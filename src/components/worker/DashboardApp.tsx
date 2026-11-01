@@ -53,6 +53,8 @@ import {
 } from "@/lib/worker/hrShared";
 import {
   initWorkSession,
+  fetchTodayWorkSession,
+  subscribeTodayWorkSession,
   syncWorkSession,
   endWorkSession,
   workedMs,
@@ -528,22 +530,43 @@ export default function DashboardApp() {
       const storedOt = parseInt(sessionStorage.getItem("workerOvertimeMinutes") || "0", 10) || 0;
       setOvertimeMinutes(storedOt);
 
-      const connInfo = detectConnectionInfo();
-      const verifiedDate = sessionStorage.getItem("mft_office_verified_date");
-      if (storedMode === "clocked-in" && !connInfo.isCellular && verifiedDate === localYmd()) {
-        // Page refresh while on shift (and verified on Wi-Fi / Office): resume today's record.
-        setShiftMode("clocked-in");
-        const ws = await initWorkSession(fb.db, {
-          uid: userId,
-          firstName: data.firstName,
-          lastName: data.lastName,
-          email: data.email,
-        });
+      const todayStr = localYmd();
+      // Always check Firestore first so logging in from a second device, opening a new tab,
+      // or refreshing immediately resumes an already-running shift without asking to "Start Shift" again.
+      const todayRemote = await fetchTodayWorkSession(fb.db, userId).catch(() => null);
+
+      if (todayRemote?.state.isActive) {
+        const ws = todayRemote.state;
         setSession(ws);
+        setShiftMode("clocked-in");
+        setShowShiftChoiceModal(false);
+        setOutsideLocationModalOpen(false);
+        if (todayRemote.taskIds.length > 0) {
+          setSelectedShiftTaskIds(todayRemote.taskIds);
+        }
+        if (todayRemote.taskNote) {
+          setShiftTaskNote(todayRemote.taskNote);
+        }
         const storedLastCheckIn = parseInt(sessionStorage.getItem("workerLastCheckInTime") || "0", 10);
-        const initialCheckInTs = storedLastCheckIn > 0 ? storedLastCheckIn : (ws?.segmentStart.getTime() ?? Date.now());
+        const initialCheckInTs = Math.max(storedLastCheckIn, todayRemote.lastCheckInMs || ws.segmentStart.getTime());
         lastCheckInTimeRef.current = initialCheckInTs;
-        sessionStorage.setItem("workerLastCheckInTime", String(initialCheckInTs));
+        try {
+          sessionStorage.setItem("workerShiftMode", "clocked-in");
+          sessionStorage.setItem("mft_office_verified_date", todayStr);
+          sessionStorage.setItem("workerLoginTime", ws.startTime.toISOString());
+          sessionStorage.setItem("workerLastCheckInTime", String(initialCheckInTs));
+        } catch {
+          /* ignore sessionStorage errors */
+        }
+        lastSyncRef.current = Date.now();
+        syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
+        if (!data.isOnline) {
+          updateDoc(doc(fb.db, "workers", userId), {
+            isOnline: true,
+            presenceStatus: "active",
+            lastActiveAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       } else {
         if (storedMode === "clocked-in") {
           try {
@@ -559,10 +582,10 @@ export default function DashboardApp() {
             presenceStatus: "offline",
           }).catch(() => {});
         }
-        // Open task selection & shift start modal immediately upon entering the system
+        // Keep today's banked hours visible if the worker already worked and clocked out earlier today
+        setSession(todayRemote?.state ?? null);
         setShiftMode(storedMode === "view-only" ? "view-only" : null);
-        setSession(null);
-        setShowShiftChoiceModal(true);
+        setShowShiftChoiceModal(storedMode !== "view-only");
       }
     },
     [router],
@@ -603,6 +626,9 @@ export default function DashboardApp() {
       const fb = getFirebase();
       if (!fb || !uid || !profile || shiftBusy) return;
 
+      // Capture exact moment the worker clicked "Start Shift" so network IP/settings checks never delay startTime
+      const shiftClickTime = new Date();
+
       let chosenTasks = myActiveTasks
         .filter((t) => selectedShiftTaskIds.includes(t.id))
         .map((t) => {
@@ -616,36 +642,50 @@ export default function DashboardApp() {
           return item;
         });
 
-      // If starting from inside OutsideLocationMissionModal (or with verification flags) and no task was checked, auto-select the first active task
+      // Auto-select in-progress or first active task if none was explicitly checked so shift starts immediately on first click
       if (myActiveTasks.length > 0 && chosenTasks.length === 0 && !shiftTaskNote.trim()) {
-        if (
-          (outsideLocationModalOpen ||
-            opts?.wifiJustVerified ||
-            opts?.pinJustVerified ||
-            opts?.pcJustAuthorized) &&
-          myActiveTasks[0]
-        ) {
-          const first = myActiveTasks[0];
-          const fallbackItem: { id: string; title: string; projectName?: string } = {
-            id: String(first.id || ""),
-            title: String(first.title || "Untitled Task"),
+        const autoTargets = myActiveTasks.filter((t) => t.status === "in-progress");
+        const fallbackList = autoTargets.length > 0 ? autoTargets : [myActiveTasks[0]!];
+        chosenTasks = fallbackList.map((t) => {
+          const item: { id: string; title: string; projectName?: string } = {
+            id: String(t.id || ""),
+            title: String(t.title || "Untitled Task"),
           };
-          if (first.projectName) {
-            fallbackItem.projectName = String(first.projectName);
+          if (t.projectName) {
+            item.projectName = String(t.projectName);
           }
-          chosenTasks = [fallbackItem];
-          setSelectedShiftTaskIds([first.id]);
-        } else {
-          setShowShiftChoiceModal(true);
-          toast.warning("يرجى اختيار المهام التي ستعمل عليها أولاً", {
-            description: "حدد مهمة واحدة على الأقل من قائمتك لبدء الشيفت وإبلاغ الإدارة.",
-          });
-          return;
-        }
+          return item;
+        });
+        setSelectedShiftTaskIds(fallbackList.map((t) => t.id));
       }
 
       setShiftBusy(true);
       try {
+        const todayStr = localYmd(shiftClickTime);
+
+        // If the shift is ALREADY active today in Firestore (started on another device/tab), attach to it seamlessly!
+        const existingToday = await fetchTodayWorkSession(fb.db, uid, shiftClickTime).catch(() => null);
+        if (existingToday?.state.isActive) {
+          const ws = existingToday.state;
+          setSession(ws);
+          setShiftMode("clocked-in");
+          setShowShiftChoiceModal(false);
+          setOutsideLocationModalOpen(false);
+          const checkInTs = Math.max(lastCheckInTimeRef.current, existingToday.lastCheckInMs || ws.segmentStart.getTime());
+          lastCheckInTimeRef.current = checkInTs;
+          try {
+            sessionStorage.setItem("workerShiftMode", "clocked-in");
+            sessionStorage.setItem("mft_office_verified_date", todayStr);
+            sessionStorage.setItem("workerLoginTime", ws.startTime.toISOString());
+            sessionStorage.setItem("workerLastCheckInTime", String(checkInTs));
+          } catch {
+            /* ignore */
+          }
+          syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
+          toast.success("الشيفت يعمل بالفعل — تم مزامنة عداد الوقت من لحظة البدء ✓");
+          return;
+        }
+
         // Always fetch the latest HR settings (including universal mirror) so newly registered Wi-Fi IPs work immediately
         let effectiveHrSettings = hrSettings;
         try {
@@ -658,7 +698,6 @@ export default function DashboardApp() {
 
         // Non-GPS Office & Mission Gate (always enforced unless Admin explicitly turns off enforceGeofence)
         const officeGateEnforced = effectiveHrSettings.enforceGeofence !== false;
-        const todayStr = localYmd();
         const connInfo = detectConnectionInfo();
 
         const hasApprovedTodayMission = exceptions.some(
@@ -733,6 +772,7 @@ export default function DashboardApp() {
             selectedTasks: chosenTasks,
             note: shiftTaskNote.trim() || undefined,
             sendNotification: true,
+            requestedStartTime: shiftClickTime,
           },
         );
         if (!ws) throw new Error("no session");
@@ -1330,7 +1370,80 @@ export default function DashboardApp() {
     return () => window.clearInterval(id);
   }, [uid, profile, shiftMode, overtimeMinutes, shiftCompletedModalOpen, isWorkerIdle]);
 
-  /** Best-effort save when the tab is hidden or closed so hours aren't lost. */
+  /** Real-time cross-device / cross-tab shift synchronization for today's workSession. */
+  useEffect(() => {
+    if (!uid) return;
+    const fb = getFirebase();
+    if (!fb) return;
+
+    const unsub = registerUnsub(
+      subscribeTodayWorkSession(fb.db, uid, (remote) => {
+        if (loggingOutRef.current) return;
+        const todayStr = localYmd();
+
+        if (remote?.state.isActive) {
+          const rState = remote.state;
+          setSession((prev) => {
+            if (
+              prev &&
+              prev.id === rState.id &&
+              prev.isActive === true &&
+              prev.startTime.getTime() === rState.startTime.getTime() &&
+              prev.segmentStart.getTime() === rState.segmentStart.getTime() &&
+              prev.priorMs === rState.priorMs
+            ) {
+              return prev;
+            }
+            return rState;
+          });
+          if (remote.lastCheckInMs > lastCheckInTimeRef.current) {
+            lastCheckInTimeRef.current = remote.lastCheckInMs;
+            try {
+              sessionStorage.setItem("workerLastCheckInTime", String(remote.lastCheckInMs));
+            } catch {
+              /* ignore */
+            }
+          }
+          setShiftMode((prevMode) => {
+            if (prevMode !== "clocked-in") {
+              setShowShiftChoiceModal(false);
+              setOutsideLocationModalOpen(false);
+              try {
+                sessionStorage.setItem("workerShiftMode", "clocked-in");
+                sessionStorage.setItem("mft_office_verified_date", todayStr);
+                sessionStorage.setItem("workerLoginTime", rState.startTime.toISOString());
+              } catch {
+                /* ignore */
+              }
+            }
+            return "clocked-in";
+          });
+        } else if (remote && !remote.state.isActive) {
+          // If the worker clocked out on another device/tab, stop the active timer here too
+          if (sessionRef.current?.isActive) {
+            stopContinuousCheckInAlarm();
+            setCheckInModalOpen(false);
+            setIsWorkerIdle(false);
+            setShiftCompletedModalOpen(false);
+            setSession(remote.state);
+            setShiftMode("view-only");
+            try {
+              sessionStorage.setItem("workerShiftMode", "view-only");
+              sessionStorage.removeItem("mft_office_verified_date");
+              sessionStorage.removeItem("workerLoginTime");
+            } catch {
+              /* ignore */
+            }
+          } else if (!sessionRef.current) {
+            setSession(remote.state);
+          }
+        }
+      }),
+    );
+    return () => unsub();
+  }, [uid, registerUnsub]);
+
+  /** Best-effort save when the tab is hidden, closed, or brought back to foreground so hours aren't lost. */
   useEffect(() => {
     if (shiftMode !== "clocked-in") return;
     const flush = () => {
@@ -1338,16 +1451,18 @@ export default function DashboardApp() {
       const ws = sessionRef.current;
       if (fb && ws?.isActive && !loggingOutRef.current) {
         lastSyncRef.current = Date.now();
-        syncWorkSession(fb.db, ws).catch(() => {});
+        syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
       }
     };
     const onVis = () => {
-      if (document.visibilityState === "hidden") flush();
+      flush();
     };
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", flush);
     window.addEventListener("pagehide", flush);
     return () => {
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", flush);
       window.removeEventListener("pagehide", flush);
     };
   }, [shiftMode]);
@@ -1726,7 +1841,7 @@ export default function DashboardApp() {
         if (prev.length > 0) return prev.filter((id) => activeRows.some((r) => r.id === id));
         const inProg = activeRows.filter((r) => r.status === "in-progress").map((r) => r.id);
         if (inProg.length > 0) return inProg;
-        return activeRows.length === 1 ? [activeRows[0]!.id] : [];
+        return activeRows.length >= 1 ? [activeRows[0]!.id] : [];
       });
 
       if (!isInitialRender) {

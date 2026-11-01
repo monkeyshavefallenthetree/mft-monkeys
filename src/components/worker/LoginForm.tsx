@@ -141,8 +141,6 @@ export default function LoginForm() {
       await Promise.race([
         updateDoc(wref, {
           lastLogin: serverTimestamp(),
-          isOnline: false,
-          presenceStatus: "offline",
         }).catch(() => {}),
         new Promise<void>((resolve) => setTimeout(() => resolve(), 2500)),
       ]);
