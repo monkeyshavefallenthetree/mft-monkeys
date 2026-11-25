@@ -16,6 +16,7 @@ import { getFirebase, isFirebaseConfigured } from "@/lib/firebase";
 import { markAlertRead, markAlertsRead, subscribeAlertsForWorker, type AlertRow } from "@/lib/worker/alerts";
 import { subscribeChatNotifications, type ChatNotification } from "@/lib/worker/chatNotifications";
 import {
+  loadWorkerExceptions,
   subscribeWorkerExceptions,
   submitException,
   type ExceptionRow,
@@ -60,8 +61,22 @@ import {
   workedMs,
   confirmPresenceCheckIn,
   markSessionIdle,
+  reconcileStalePastSessions,
+  updateSessionOvertime,
+  markSessionNotificationSent,
   type WorkSessionState,
 } from "@/lib/worker/session";
+import { cairoDayOfWeek, cairoYmd, formatCairoTime } from "@/lib/worker/cairoTime";
+import {
+  CHECKIN_CYCLE_MS,
+  CHECKIN_EARLY_WINDOW_SECONDS,
+  CHECKIN_TRIGGER_MS,
+  DEFAULT_AUTO_CLOCK_OUT_GRACE_MS,
+  computeAllowedShiftMs,
+  evaluateShiftLifecycle,
+  resolveTodayOvertimeMinutes,
+  type AutoClockOutReason,
+} from "@/lib/worker/shiftLifecycle";
 import { getTaskAssigneeIds, type TaskRow } from "@/lib/worker/tasks";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import TasksPanel from "./TasksPanel";
@@ -109,6 +124,7 @@ import OutsideLocationMissionModal from "./OutsideLocationMissionModal";
 import PermissionLeaveCard from "./PermissionLeaveCard";
 import ExpensesPanel from "./ExpensesPanel";
 import PwaPushBanner from "./PwaPushBanner";
+import { notifyAdmins } from "@/lib/worker/adminNotifications";
 import { sendWebPushToWorkers, showBackgroundNotification } from "@/lib/worker/webPush";
 
 const MARKETING =
@@ -142,14 +158,6 @@ type WorkerDoc = {
   priorUsedLeaveDays?: number;
   carriedOverLeaveDays?: number;
 };
-
-const SHIFT_MS = 8 * 60 * 60 * 1000;
-/** 2-hour check-in cycle (120 minutes). */
-const CHECKIN_CYCLE_MS = 2 * 60 * 60 * 1000;
-/** 10-minute early check-in window at the end of every 2 hours (600 seconds). */
-const CHECKIN_EARLY_WINDOW_SECONDS = 10 * 60;
-/** Trigger point: 1h 50m into the 2h cycle (10 minutes before the 2 hours end). */
-const CHECKIN_TRIGGER_MS = CHECKIN_CYCLE_MS - CHECKIN_EARLY_WINDOW_SECONDS * 1000;
 
 const ICON = {
   tasks: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4",
@@ -297,14 +305,24 @@ export default function DashboardApp() {
   const [showShiftChoiceModal, setShowShiftChoiceModal] = useState(false);
   const [shiftBusy, setShiftBusy] = useState(false);
   const [overtimeMinutes, setOvertimeMinutes] = useState(0);
+  const overtimeMinutesRef = useRef(0);
+  overtimeMinutesRef.current = overtimeMinutes;
+  const [todayCairoYmd, setTodayCairoYmd] = useState<string>(() => cairoYmd());
+  const serverClockOffsetRef = useRef<number>(0);
+  const getServerNowMs = useCallback(() => Date.now() + serverClockOffsetRef.current, []);
   const [shiftCompletedModalOpen, setShiftCompletedModalOpen] = useState(false);
+  const shiftCompletedModalOpenRef = useRef(false);
+  shiftCompletedModalOpenRef.current = shiftCompletedModalOpen;
   const [autoLogoutSeconds, setAutoLogoutSeconds] = useState(120);
   const [showOvertimeForm, setShowOvertimeForm] = useState(false);
+  const showOvertimeFormRef = useRef(false);
+  showOvertimeFormRef.current = showOvertimeForm;
   const [overtimeRequestedMins, setOvertimeRequestedMins] = useState(60);
   const [overtimeReason, setOvertimeReason] = useState("");
   const [overtimeSubmitting, setOvertimeSubmitting] = useState(false);
   const [isProactiveOvertimeOpen, setIsProactiveOvertimeOpen] = useState(false);
-  const shiftWarningGivenRef = useRef(false);
+  const autoClockOutInFlightRef = useRef(false);
+  const notifInFlightRef = useRef<Set<string>>(new Set());
   const [alerts, setAlerts] = useState<AlertRow[]>([]);
   const [exceptions, setExceptions] = useState<ExceptionRow[]>([]);
   const [exceptionsLoading, setExceptionsLoading] = useState(true);
@@ -318,6 +336,8 @@ export default function DashboardApp() {
   const [exceptionType, setExceptionType] = useState("late");
   const [advanceAmount, setAdvanceAmount] = useState<number>(500);
   const [hrSettings, setHrSettings] = useState<HrSettings>(DEFAULT_HR_SETTINGS);
+  const hrSettingsRef = useRef<HrSettings>(DEFAULT_HR_SETTINGS);
+  hrSettingsRef.current = hrSettings;
   const hrSettingsLoadedRef = useRef(false);
   const [holidays, setHolidays] = useState<HolidayItem[]>([]);
   const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
@@ -327,16 +347,19 @@ export default function DashboardApp() {
   const [selectedShiftTaskIds, setSelectedShiftTaskIds] = useState<string[]>([]);
   const [shiftTaskNote, setShiftTaskNote] = useState("");
   const [checkInModalOpen, setCheckInModalOpen] = useState(false);
+  const checkInModalAutoOpenedRef = useRef(false);
   const [checkInSecondsRemaining, setCheckInSecondsRemaining] = useState(CHECKIN_EARLY_WINDOW_SECONDS);
   const [isWorkerIdle, setIsWorkerIdle] = useState(false);
-  const lastCheckInTimeRef = useRef<number>(Date.now());
-  const checkInNotifiedRef = useRef(false);
+  /** Authoritative check-in cycle start (ms) from Firestore — initialized to 0, NEVER mount-time Date.now(). */
+  const lastCheckInTimeRef = useRef<number>(0);
   const [online, setOnline] = useState(true);
   const [lastSyncAt, setLastSyncAt] = useState<Date | null>(null);
   const [soundOn, setSoundOn] = useState(true);
   const lastSyncRef = useRef(0);
   const sessionRef = useRef<WorkSessionState | null>(null);
   sessionRef.current = session;
+  const profileRef = useRef<(WorkerDoc & { uid: string }) | null>(null);
+  profileRef.current = profile;
   const loggingOutRef = useRef(false);
 
   // HR-POL-2026: permission ledger, smart clock-out, smart late clock-in, and leave balance
@@ -432,7 +455,8 @@ export default function DashboardApp() {
     [effectiveLedger],
   );
   const policyOffDay =
-    (hrSettings.weekendDays || [5, 6]).includes(new Date().getDay()) || !!isDateHoliday(localYmd(), holidays);
+    (hrSettings.weekendDays || [5, 6]).includes(cairoDayOfWeek(todayCairoYmd)) ||
+    !!isDateHoliday(todayCairoYmd, holidays);
   const policyRef = useRef<{ active: boolean; offDay: boolean; cfg: Policy2026Config; usage: CycleUsage }>({
     active: true,
     offDay: false,
@@ -445,22 +469,52 @@ export default function DashboardApp() {
    * Required shift end if leaving now would be an early leave OR if the worker
    * clocked in late today under HR-POL-2026, so SmartClockOutModal always appears
    * with Exception / Lateness Deduction / Permission options.
+   *
+   * Avoids double-charging late arrivals: if the worker arrived late and took no
+   * midday break, `requiredShiftEnd` (19:00) applies without adding late minutes on top.
+   * Only unpaid midday breaks extend the required shift end.
    */
   const policyEarlyGate = useCallback((): Date | null => {
     const p = policyRef.current;
     const ws = sessionRef.current;
     if (!ws?.isActive || p.offDay) return null;
+    const nowMs = getServerNowMs();
     const stdMs = (p.cfg.standardHours || 8) * 3_600_000;
-    const worked = workedMs(ws);
+    const worked = workedMs(ws, nowMs);
     const officialEnd = requiredShiftEnd(ws.startTime, p.cfg);
-    const dynamicEnd = new Date(Date.now() + Math.max(0, stdMs - worked));
-    const effectiveEnd =
-      dynamicEnd.getTime() > officialEnd.getTime() ? dynamicEnd : officialEnd;
     const lateEv = evaluateClockIn(ws.startTime, p.usage, p.cfg);
-    const isEarly = Date.now() < effectiveEnd.getTime() || worked < stdMs - 60_000;
     const isLate = lateEv.status !== "on-time";
+
+    // Unpaid midday break time taken between first clock-in and now
+    const breakMs = Math.max(0, (nowMs - ws.startTime.getTime()) - worked);
+    const effectiveEnd = isLate
+      ? new Date(officialEnd.getTime() + breakMs)
+      : new Date(Math.max(officialEnd.getTime(), nowMs + Math.max(0, stdMs - worked)));
+
+    const isEarly = nowMs < effectiveEnd.getTime() - 60_000 || (!isLate && worked < stdMs - 60_000);
     return isEarly || isLate ? effectiveEnd : null;
-  }, []);
+  }, [getServerNowMs]);
+
+  /** Syncs authoritative server time so device clock skew cannot break timers or midnight rollover. */
+  const syncServerClock = useCallback(async (): Promise<number> => {
+    try {
+      const t0 = Date.now();
+      const res = await fetch("/api/server-time", { cache: "no-store" });
+      const t1 = Date.now();
+      if (res.ok) {
+        const data = (await res.json()) as { nowMs?: number; cairoYmd?: string };
+        if (typeof data.nowMs === "number" && Number.isFinite(data.nowMs)) {
+          serverClockOffsetRef.current = data.nowMs - Math.round((t0 + t1) / 2);
+          const nextYmd = data.cairoYmd || cairoYmd(new Date(data.nowMs));
+          setTodayCairoYmd((prev) => (prev === nextYmd ? prev : nextYmd));
+          return data.nowMs;
+        }
+      }
+    } catch {
+      /* keep current offset on offline */
+    }
+    return getServerNowMs();
+  }, [getServerNowMs]);
 
   /** Tab is mirrored to `?tab=` so refreshes and shared links keep context. */
   const setTab = useCallback((next: Tab) => {
@@ -477,8 +531,10 @@ export default function DashboardApp() {
     if (fromUrl && TAB_IDS.includes(fromUrl)) setTabState(fromUrl);
     setSoundOn(isSoundEnabled());
     setOnline(navigator.onLine);
+    void syncServerClock();
     const on = () => {
       setOnline(true);
+      void syncServerClock();
       toast.success("Back online", { description: "Your changes will sync automatically." });
     };
     const off = () => setOnline(false);
@@ -488,7 +544,7 @@ export default function DashboardApp() {
       window.removeEventListener("online", on);
       window.removeEventListener("offline", off);
     };
-  }, []);
+  }, [syncServerClock]);
 
   // Collect Firestore listener unsubscribers
   const firestoreUnsubs = useRef<Array<() => void>>([]);
@@ -501,14 +557,162 @@ export default function DashboardApp() {
     firestoreUnsubs.current = [];
   }, []);
 
+  /**
+   * Sends ONE deduplicated push to the worker (Web Push + native Expo Push).
+   * Falls back to a local Service Worker notification ONLY if no push endpoint was reached,
+   * eliminating duplicate OS notifications when the app is open.
+   */
+  const dispatchSelfNotification = useCallback(
+    async (payload: {
+      recipientUid: string;
+      title: string;
+      body: string;
+      tab?: string;
+      tag: string;
+      urgent?: boolean;
+      topic?: string;
+    }) => {
+      const fb = getFirebase();
+      let sent = 0;
+      if (fb) {
+        try {
+          const res = await sendWebPushToWorkers(fb.db, {
+            recipientUids: [payload.recipientUid],
+            title: payload.title,
+            body: payload.body,
+            tab: payload.tab,
+            tag: payload.tag,
+            dedupe: true,
+            urgent: payload.urgent !== false,
+            requireInteraction: true,
+            topic: payload.topic,
+          });
+          sent = res.sent;
+        } catch {
+          sent = 0;
+        }
+      }
+      if (sent === 0) {
+        await showBackgroundNotification({
+          title: payload.title,
+          body: payload.body,
+          tab: payload.tab,
+          tag: payload.tag,
+          dedupe: true,
+          urgent: payload.urgent !== false,
+          requireInteraction: true,
+        });
+      }
+    },
+    [],
+  );
+
+  /**
+   * Executes capped, deduplicated auto clock-out when a shift reaches its limit + grace
+   * or is found unclosed from a previous Cairo day. Strictly closes check-in modals/alarms
+   * so stale 2-hour check-in alerts NEVER fire after a shift has ended.
+   */
+  const executeAutoClockOut = useCallback(
+    async (
+      ws: WorkSessionState,
+      params: {
+        userId: string;
+        workerName: string;
+        reason: AutoClockOutReason;
+        cappedLogoutMs: number;
+        cappedTotalWorkTimeMs: number;
+        shouldSendPush: boolean;
+      },
+    ): Promise<WorkSessionState | null> => {
+      if (autoClockOutInFlightRef.current) return null;
+      const fb = getFirebase();
+      if (!fb) return null;
+
+      autoClockOutInFlightRef.current = true;
+      stopContinuousCheckInAlarm();
+      checkInModalAutoOpenedRef.current = false;
+      setCheckInModalOpen(false);
+      setIsWorkerIdle(false);
+      setShiftCompletedModalOpen(false);
+      setShowOvertimeForm(false);
+
+      try {
+        const cappedLogoutDate = new Date(params.cappedLogoutMs);
+        const banked = await endWorkSession(fb.db, ws, {
+          autoClockOut: true,
+          reason: params.reason,
+          cappedLogoutTime: cappedLogoutDate,
+          cappedTotalWorkTimeMs: params.cappedTotalWorkTimeMs,
+          markAutoClockOutNotified: params.shouldSendPush,
+        });
+
+        consumeOfficePinVerification(params.userId, cairoYmd(new Date(getServerNowMs())));
+        try {
+          sessionStorage.setItem("workerShiftMode", "view-only");
+          sessionStorage.removeItem("mft_office_verified_date");
+          sessionStorage.removeItem("workerLoginTime");
+          sessionStorage.removeItem("workerLastCheckInTime");
+          sessionStorage.removeItem("workerOvertimeMinutes");
+        } catch {
+          /* ignore */
+        }
+
+        setSession(banked);
+        setShiftMode("view-only");
+        setShowShiftChoiceModal(false);
+        setOvertimeMinutes(0);
+
+        const endTimeStr = formatCairoTime(cappedLogoutDate);
+        const loggedStr = formatHM(params.cappedTotalWorkTimeMs);
+        toast.info("تم تسجيل الانصراف تلقائيًا · Auto Clocked Out", {
+          description: `تم إنهاء الشيفت تلقائيًا عند ${endTimeStr} (${loggedStr} مسجلة).`,
+          duration: 8000,
+        });
+
+        if (params.shouldSendPush) {
+          void dispatchSelfNotification({
+            recipientUid: params.userId,
+            title: "Auto Clocked Out ✅ · تم تسجيل الانصراف تلقائيًا",
+            body: `انتهى الشيفت وتم تسجيل انصرافك تلقائيًا عند ${endTimeStr} (${loggedStr}).`,
+            tab: "time",
+            tag: `mft-auto-clockout-${ws.id}`,
+            topic: `auto_out_${ws.date.replace(/-/g, "")}`,
+            urgent: true,
+          });
+          void notifyAdmins(fb.db, {
+            targetRoles: ["super_admin", "hr_admin"],
+            category: "hr",
+            eventType: "worker_auto_clock_out",
+            title: `⏹️ Auto Clock-Out: ${params.workerName}`,
+            body: `${params.workerName} was automatically clocked out at ${endTimeStr} (${loggedStr} logged, reason: ${params.reason}).`,
+            href: "/admin/work-sessions",
+            actorUid: params.userId,
+            actorName: params.workerName,
+          }).catch(() => {});
+        }
+        return banked;
+      } catch (err) {
+        console.error("[DashboardApp] executeAutoClockOut failed:", err);
+        return null;
+      } finally {
+        autoClockOutInFlightRef.current = false;
+      }
+    },
+    [dispatchSelfNotification, getServerNowMs],
+  );
+
   const loadDashboardData = useCallback(
     async (userId: string) => {
       if (loggingOutRef.current) return;
       const fb = getFirebase();
       if (!fb) return;
 
-      const wref = doc(fb.db, "workers", userId);
-      const snap = await getDoc(wref);
+      const [snap, syncedNowMs, latestHr] = await Promise.all([
+        getDoc(doc(fb.db, "workers", userId)),
+        syncServerClock(),
+        fetchLatestHrSettings(fb.db, hrSettingsRef.current).catch(() => hrSettingsRef.current),
+      ]);
+
       if (!snap.exists()) {
         toast.error("Worker profile not found.");
         await signOut(fb.auth);
@@ -523,20 +727,118 @@ export default function DashboardApp() {
         return;
       }
 
+      hrSettingsRef.current = latestHr;
+      hrSettingsLoadedRef.current = true;
+      setHrSettings(latestHr);
       setProfile({ uid: userId, ...data });
       setSalaryVal(String(data.expectedSalary ?? ""));
 
-      const storedMode = sessionStorage.getItem("workerShiftMode") as "clocked-in" | "view-only" | null;
-      const storedOt = parseInt(sessionStorage.getItem("workerOvertimeMinutes") || "0", 10) || 0;
-      setOvertimeMinutes(storedOt);
+      const wName = `${data.firstName ?? ""} ${data.lastName ?? ""}`.trim() || (data.email ?? userId);
+      const todayStr = cairoYmd(new Date(syncedNowMs));
+      setTodayCairoYmd(todayStr);
 
-      const todayStr = localYmd();
-      // Always check Firestore first so logging in from a second device, opening a new tab,
-      // or refreshing immediately resumes an already-running shift without asking to "Start Shift" again.
-      const todayRemote = await fetchTodayWorkSession(fb.db, userId).catch(() => null);
+      // 1. Immediately auto-close any unclosed past-day sessions (`date < todayCairoYmd`)
+      //    and notify the worker & HR if a past-day shift was just closed here.
+      const reconciledPast = await reconcileStalePastSessions(fb.db, userId, latestHr, syncedNowMs).catch(() => []);
+      for (const past of reconciledPast) {
+        const endTimeStr = formatCairoTime(new Date(past.cappedLogoutMs));
+        const loggedStr = formatHM(past.cappedTotalWorkTimeMs);
+        toast.info(`تم تسجيل انصراف تلقائي ليوم ${past.date} · Past Shift Auto-Closed`, {
+          description: `تم إغلاق الشيفت المفتوح من يوم ${past.date} تلقائيًا عند ${endTimeStr} (${loggedStr} مسجلة).`,
+          duration: 9000,
+        });
+        if (past.shouldSendAutoClockOutPush) {
+          void dispatchSelfNotification({
+            recipientUid: userId,
+            title: "Auto Clocked Out ✅ · تم تسجيل الانصراف تلقائيًا",
+            body: `تم إغلاق الشيفت المفتوح ليوم ${past.date} تلقائيًا عند ${endTimeStr} (${loggedStr}).`,
+            tab: "time",
+            tag: `mft-auto-clockout-${past.id}`,
+            topic: `auto_out_${past.date.replace(/-/g, "")}`,
+            urgent: true,
+          });
+          void notifyAdmins(fb.db, {
+            targetRoles: ["super_admin", "hr_admin"],
+            category: "hr",
+            eventType: "worker_auto_clock_out",
+            title: `⏹️ Auto Clock-Out (${past.date}): ${wName}`,
+            body: `${wName}'s unclosed shift from ${past.date} was automatically clocked out at ${endTimeStr} (${loggedStr} logged, reason: past_day_unclosed).`,
+            href: "/admin/work-sessions",
+            actorUid: userId,
+            actorName: wName,
+          }).catch(() => {});
+        }
+      }
+
+      const storedMode = sessionStorage.getItem("workerShiftMode") as "clocked-in" | "view-only" | null;
+      // 2. Fetch today's authoritative session AND today's overtime requests in parallel so
+      //    reloading during HR-approved overtime NEVER falsely triggers auto clock-out at 8h.
+      const [todayRemote, initialExceptions] = await Promise.all([
+        fetchTodayWorkSession(fb.db, userId, new Date(syncedNowMs)).catch(() => null),
+        loadWorkerExceptions(fb.db, userId).catch(() => [] as ExceptionRow[]),
+      ]);
 
       if (todayRemote?.state.isActive) {
         const ws = todayRemote.state;
+        const authoritativeOt = resolveTodayOvertimeMinutes(todayStr, initialExceptions, ws.overtimeMinutes);
+        setOvertimeMinutes(authoritativeOt);
+        overtimeMinutesRef.current = authoritativeOt;
+        if (authoritativeOt !== (ws.overtimeMinutes ?? 0)) {
+          void updateSessionOvertime(fb.db, ws.id, authoritativeOt, latestHr.standardHours || 8).catch(() => {});
+        }
+
+        const policyConfig = policyConfigFromSettings(latestHr);
+        const graceMs =
+          typeof latestHr.autoClockOutGraceMinutes === "number" &&
+          Number.isFinite(latestHr.autoClockOutGraceMinutes) &&
+          latestHr.autoClockOutGraceMinutes >= 0
+            ? latestHr.autoClockOutGraceMinutes * 60_000
+            : DEFAULT_AUTO_CLOCK_OUT_GRACE_MS;
+
+        // 3. Evaluate lifecycle BEFORE calling syncWorkSession so an overdue shift is NEVER
+        //    written with inflated hours (e.g. 13h) and NEVER fires a stale 2h check-in alert!
+        const ev = evaluateShiftLifecycle(
+          {
+            date: ws.date,
+            isActive: ws.isActive,
+            startTimeMs: ws.startTime.getTime(),
+            segmentStartMs: ws.segmentStart.getTime(),
+            priorMs: ws.priorMs,
+            presenceStatus: ws.presenceStatus,
+            lastActiveCheckAtMs: todayRemote.lastCheckInMs,
+            standardHours: ws.standardHours ?? latestHr.standardHours ?? 8,
+            overtimeMinutes: authoritativeOt,
+            allowedShiftMs: ws.allowedShiftMs,
+            checkInNotifiedForAtMs: ws.checkInNotifiedForAtMs,
+            idleNotifiedForAtMs: ws.idleNotifiedForAtMs,
+            shiftWarningNotifiedForMs: ws.shiftWarningNotifiedForMs,
+            shiftCompleteNotifiedForMs: ws.shiftCompleteNotifiedForMs,
+            autoClockOutNotifiedAtMs: ws.autoClockOutNotifiedAtMs,
+          },
+          {
+            nowMs: syncedNowMs,
+            todayCairoYmd: todayStr,
+            standardHours: latestHr.standardHours || 8,
+            overtimeMinutes: authoritativeOt,
+            autoClockOutGraceMs: graceMs,
+            policy2026Enabled: latestHr.policy2026Enabled,
+            shiftStartTime: latestHr.shiftStartTime,
+            lateCutoffTime: policyConfig.lateCutoffTime,
+          },
+        );
+
+        if (ev.action === "auto_clock_out") {
+          await executeAutoClockOut(ws, {
+            userId,
+            workerName: wName,
+            reason: ev.autoClockOutReason ?? "shift_limit_reached",
+            cappedLogoutMs: ev.cappedLogoutMs,
+            cappedTotalWorkTimeMs: ev.cappedTotalWorkTimeMs,
+            shouldSendPush: ev.shouldSendAutoClockOutPush,
+          });
+          return;
+        }
+
         setSession(ws);
         setShiftMode("clocked-in");
         setShowShiftChoiceModal(false);
@@ -547,19 +849,35 @@ export default function DashboardApp() {
         if (todayRemote.taskNote) {
           setShiftTaskNote(todayRemote.taskNote);
         }
-        const storedLastCheckIn = parseInt(sessionStorage.getItem("workerLastCheckInTime") || "0", 10);
-        const initialCheckInTs = Math.max(storedLastCheckIn, todayRemote.lastCheckInMs || ws.segmentStart.getTime());
-        lastCheckInTimeRef.current = initialCheckInTs;
+
+        // Authoritative check-in timestamp strictly from Firestore (never inflated by stale sessionStorage / Date.now())
+        lastCheckInTimeRef.current = todayRemote.lastCheckInMs;
         try {
           sessionStorage.setItem("workerShiftMode", "clocked-in");
           sessionStorage.setItem("mft_office_verified_date", todayStr);
           sessionStorage.setItem("workerLoginTime", ws.startTime.toISOString());
-          sessionStorage.setItem("workerLastCheckInTime", String(initialCheckInTs));
+          sessionStorage.setItem("workerLastCheckInTime", String(todayRemote.lastCheckInMs));
+          sessionStorage.setItem("workerOvertimeMinutes", String(authoritativeOt));
         } catch {
           /* ignore sessionStorage errors */
         }
-        lastSyncRef.current = Date.now();
-        syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
+
+        if (ev.action === "shift_complete") {
+          setShiftCompletedModalOpen(true);
+          setAutoLogoutSeconds(ev.autoClockOutSecondsRemaining);
+        } else if (ev.action === "checkin_due") {
+          checkInModalAutoOpenedRef.current = true;
+          setCheckInModalOpen(true);
+          setCheckInSecondsRemaining(ev.checkInSecondsRemaining);
+          if (ws.presenceStatus === "idle" || ev.checkInSecondsRemaining <= 0) {
+            setIsWorkerIdle(true);
+          }
+        }
+
+        lastSyncRef.current = syncedNowMs;
+        syncWorkSession(fb.db, ws, { nowMs: syncedNowMs, maxTotalWorkTimeMs: ev.allowedMs })
+          .then(() => setLastSyncAt(new Date()))
+          .catch(() => {});
         if (!data.isOnline) {
           updateDoc(doc(fb.db, "workers", userId), {
             isOnline: true,
@@ -568,10 +886,13 @@ export default function DashboardApp() {
           }).catch(() => {});
         }
       } else {
+        setOvertimeMinutes(0);
+        overtimeMinutesRef.current = 0;
         if (storedMode === "clocked-in") {
           try {
             sessionStorage.removeItem("workerShiftMode");
             sessionStorage.removeItem("mft_office_verified_date");
+            sessionStorage.removeItem("workerOvertimeMinutes");
           } catch {
             /* ignore */
           }
@@ -588,7 +909,7 @@ export default function DashboardApp() {
         setShowShiftChoiceModal(storedMode !== "view-only");
       }
     },
-    [router],
+    [router, syncServerClock, executeAutoClockOut, dispatchSelfNotification],
   );
 
   useEffect(() => {
@@ -626,8 +947,8 @@ export default function DashboardApp() {
       const fb = getFirebase();
       if (!fb || !uid || !profile || shiftBusy) return;
 
-      // Capture exact moment the worker clicked "Start Shift" so network IP/settings checks never delay startTime
-      const shiftClickTime = new Date();
+      // Capture exact server-aligned moment the worker clicked "Start Shift" so network IP/settings checks never delay startTime
+      const shiftClickTime = new Date(getServerNowMs());
 
       let chosenTasks = myActiveTasks
         .filter((t) => selectedShiftTaskIds.includes(t.id))
@@ -661,27 +982,80 @@ export default function DashboardApp() {
 
       setShiftBusy(true);
       try {
-        const todayStr = localYmd(shiftClickTime);
+        const todayStr = cairoYmd(shiftClickTime);
 
         // If the shift is ALREADY active today in Firestore (started on another device/tab), attach to it seamlessly!
         const existingToday = await fetchTodayWorkSession(fb.db, uid, shiftClickTime).catch(() => null);
         if (existingToday?.state.isActive) {
           const ws = existingToday.state;
+          const otMins = Math.max(0, ws.overtimeMinutes ?? overtimeMinutesRef.current);
+          const effHr = hrSettingsRef.current;
+          const graceMs =
+            typeof effHr.autoClockOutGraceMinutes === "number" && Number.isFinite(effHr.autoClockOutGraceMinutes)
+              ? effHr.autoClockOutGraceMinutes * 60_000
+              : DEFAULT_AUTO_CLOCK_OUT_GRACE_MS;
+          const ev = evaluateShiftLifecycle(
+            {
+              date: ws.date,
+              isActive: ws.isActive,
+              startTimeMs: ws.startTime.getTime(),
+              segmentStartMs: ws.segmentStart.getTime(),
+              priorMs: ws.priorMs,
+              presenceStatus: ws.presenceStatus,
+              lastActiveCheckAtMs: existingToday.lastCheckInMs,
+              standardHours: ws.standardHours ?? effHr.standardHours ?? 8,
+              overtimeMinutes: otMins,
+              allowedShiftMs: ws.allowedShiftMs,
+              checkInNotifiedForAtMs: ws.checkInNotifiedForAtMs,
+              idleNotifiedForAtMs: ws.idleNotifiedForAtMs,
+              shiftWarningNotifiedForMs: ws.shiftWarningNotifiedForMs,
+              shiftCompleteNotifiedForMs: ws.shiftCompleteNotifiedForMs,
+              autoClockOutNotifiedAtMs: ws.autoClockOutNotifiedAtMs,
+            },
+            {
+              nowMs: shiftClickTime.getTime(),
+              todayCairoYmd: todayStr,
+              standardHours: effHr.standardHours || 8,
+              overtimeMinutes: otMins,
+              autoClockOutGraceMs: graceMs,
+              policy2026Enabled: effHr.policy2026Enabled,
+              shiftStartTime: effHr.shiftStartTime,
+              lateCutoffTime: policyCfg.lateCutoffTime,
+            },
+          );
+          if (ev.action === "auto_clock_out") {
+            const wName = `${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() || (profile.email ?? uid);
+            await executeAutoClockOut(ws, {
+              userId: uid,
+              workerName: wName,
+              reason: ev.autoClockOutReason ?? "shift_limit_reached",
+              cappedLogoutMs: ev.cappedLogoutMs,
+              cappedTotalWorkTimeMs: ev.cappedTotalWorkTimeMs,
+              shouldSendPush: ev.shouldSendAutoClockOutPush,
+            });
+            return;
+          }
+
           setSession(ws);
+          setOvertimeMinutes(otMins);
           setShiftMode("clocked-in");
           setShowShiftChoiceModal(false);
           setOutsideLocationModalOpen(false);
-          const checkInTs = Math.max(lastCheckInTimeRef.current, existingToday.lastCheckInMs || ws.segmentStart.getTime());
+          // Authoritative Firestore check-in timestamp (never let mount-time Date.now() override it)
+          const checkInTs = existingToday.lastCheckInMs || ws.segmentStart.getTime();
           lastCheckInTimeRef.current = checkInTs;
           try {
             sessionStorage.setItem("workerShiftMode", "clocked-in");
             sessionStorage.setItem("mft_office_verified_date", todayStr);
             sessionStorage.setItem("workerLoginTime", ws.startTime.toISOString());
             sessionStorage.setItem("workerLastCheckInTime", String(checkInTs));
+            sessionStorage.setItem("workerOvertimeMinutes", String(otMins));
           } catch {
             /* ignore */
           }
-          syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
+          syncWorkSession(fb.db, ws, { nowMs: shiftClickTime.getTime(), maxTotalWorkTimeMs: ev.allowedMs })
+            .then(() => setLastSyncAt(new Date()))
+            .catch(() => {});
           toast.success("الشيفت يعمل بالفعل — تم مزامنة عداد الوقت من لحظة البدء ✓");
           return;
         }
@@ -767,12 +1141,17 @@ export default function DashboardApp() {
             firstName: profile.firstName,
             lastName: profile.lastName,
             email: profile.email,
+            department: profile.department,
+            role: profile.role,
           },
           {
             selectedTasks: chosenTasks,
             note: shiftTaskNote.trim() || undefined,
             sendNotification: true,
             requestedStartTime: shiftClickTime,
+            nowMs: getServerNowMs(),
+            hrSettings: effectiveHrSettings,
+            overtimeMinutes: overtimeMinutesRef.current,
           },
         );
         if (!ws) throw new Error("no session");
@@ -787,34 +1166,36 @@ export default function DashboardApp() {
           }
         }
 
-        const nowTs = Date.now();
+        const nowTs = getServerNowMs();
+        const checkInBaseline = ws.segmentStart.getTime();
         try {
           sessionStorage.setItem("workerShiftMode", "clocked-in");
           sessionStorage.setItem("mft_office_verified_date", todayStr);
           const safeStartIso =
             ws.startTime instanceof Date && !isNaN(ws.startTime.getTime())
               ? ws.startTime.toISOString()
-              : new Date().toISOString();
+              : new Date(nowTs).toISOString();
           sessionStorage.setItem("workerLoginTime", safeStartIso);
-          sessionStorage.setItem("workerLastCheckInTime", String(nowTs));
+          sessionStorage.setItem("workerLastCheckInTime", String(checkInBaseline));
+          sessionStorage.setItem("workerOvertimeMinutes", String(ws.overtimeMinutes ?? 0));
         } catch {
           /* ignore sessionStorage quota/privacy errors on mobile */
         }
-        lastCheckInTimeRef.current = nowTs;
-        checkInNotifiedRef.current = false;
+        lastCheckInTimeRef.current = checkInBaseline;
+        checkInModalAutoOpenedRef.current = false;
         setCheckInModalOpen(false);
         setIsWorkerIdle(false);
         setCheckInSecondsRemaining(CHECKIN_EARLY_WINDOW_SECONDS);
 
         setSession(ws);
+        setOvertimeMinutes(ws.overtimeMinutes ?? 0);
         setShiftMode("clocked-in");
         setShowShiftChoiceModal(false);
-        shiftWarningGivenRef.current = false;
         lastSyncRef.current = nowTs;
         setLastSyncAt(new Date());
         playTerminalBeep();
         // Same-day return after an early leave → refund that early-leave permission.
-        if (ws.priorMs > 0) void reverseEarlyLeaveOnReturn(fb.db, uid, localYmd());
+        if (ws.priorMs > 0) void reverseEarlyLeaveOnReturn(fb.db, uid, todayStr);
         if (ws.priorMs > 60_000) {
           toast.success("تم استئناف الشيفت وإبلاغ الإدارة بالمهام ✓", {
             description: `تم تسجيل ${formatHM(ws.priorMs)} اليوم. التذكير القادم بعد ساعتين.`,
@@ -840,7 +1221,9 @@ export default function DashboardApp() {
       shiftTaskNote,
       hrSettings,
       exceptions,
-      outsideLocationModalOpen,
+      policyCfg.lateCutoffTime,
+      getServerNowMs,
+      executeAutoClockOut,
     ],
   );
 
@@ -849,10 +1232,14 @@ export default function DashboardApp() {
       stopContinuousCheckInAlarm();
       const fb = getFirebase();
       const ws = sessionRef.current;
-      const nowTs = Date.now();
+      const nowTs = getServerNowMs();
       lastCheckInTimeRef.current = nowTs;
-      sessionStorage.setItem("workerLastCheckInTime", String(nowTs));
-      checkInNotifiedRef.current = false;
+      try {
+        sessionStorage.setItem("workerLastCheckInTime", String(nowTs));
+      } catch {
+        /* ignore */
+      }
+      checkInModalAutoOpenedRef.current = false;
       setCheckInModalOpen(false);
       setIsWorkerIdle(false);
       setCheckInSecondsRemaining(CHECKIN_EARLY_WINDOW_SECONDS);
@@ -863,13 +1250,14 @@ export default function DashboardApp() {
         await confirmPresenceCheckIn(fb.db, ws.id, uid, {
           ...data,
           workerName: wName,
+          confirmedAtMs: nowTs,
         }).catch(() => {});
       }
       toast.success("تم تأكيد الحضور وتجديد الشيفت لساعتين كمان ✓", {
         description: "تم إيقاف صوت التنبيه وبدء دورة ساعتين جديدة.",
       });
     },
-    [uid, profile],
+    [uid, profile, getServerNowMs],
   );
 
   const chooseBrowseMode = useCallback(() => {
@@ -905,24 +1293,31 @@ export default function DashboardApp() {
       if (!ok) return;
     }
     stopContinuousCheckInAlarm();
+    checkInModalAutoOpenedRef.current = false;
     setCheckInModalOpen(false);
     setIsWorkerIdle(false);
     setShiftBusy(true);
     try {
+      const nowMs = getServerNowMs();
       let banked = ws;
-      if (fb && ws) banked = await endWorkSession(fb.db, ws);
-      if (uid) consumeOfficePinVerification(uid, localYmd());
-      sessionStorage.setItem("workerShiftMode", "view-only");
-      sessionStorage.removeItem("mft_office_verified_date");
-      sessionStorage.removeItem("workerLoginTime");
-      sessionStorage.removeItem("workerLastCheckInTime");
+      if (fb && ws) banked = await endWorkSession(fb.db, ws, { nowMs });
+      if (uid) consumeOfficePinVerification(uid, cairoYmd(new Date(nowMs)));
+      try {
+        sessionStorage.setItem("workerShiftMode", "view-only");
+        sessionStorage.removeItem("mft_office_verified_date");
+        sessionStorage.removeItem("workerLoginTime");
+        sessionStorage.removeItem("workerLastCheckInTime");
+        sessionStorage.removeItem("workerOvertimeMinutes");
+      } catch {
+        /* ignore */
+      }
       setSession(banked);
       setShiftMode("view-only");
       setShiftCompletedModalOpen(false);
       setShowOvertimeForm(false);
       playTerminalBeep();
       toast.success(opts?.reason ?? "Clocked out", {
-        description: `${formatHM(workedMs(banked))} logged today. Nice work!`,
+        description: `${formatHM(workedMs(banked, nowMs))} logged today. Nice work!`,
         duration: 6000,
       });
     } catch (e) {
@@ -931,7 +1326,7 @@ export default function DashboardApp() {
     } finally {
       setShiftBusy(false);
     }
-  }, [policyEarlyGate, uid]);
+  }, [policyEarlyGate, uid, getServerNowMs]);
 
   const handleLogout = useCallback(async (opts?: { silent?: boolean; reasonNotice?: string }) => {
     if (loggingOutRef.current) return;
@@ -961,9 +1356,10 @@ export default function DashboardApp() {
 
     const fb = getFirebase();
     const ws = sessionRef.current;
+    const nowMs = getServerNowMs();
     if (fb && ws?.isActive) {
       try {
-        await endWorkSession(fb.db, ws);
+        await endWorkSession(fb.db, ws, { nowMs });
       } catch (e) {
         console.error(e);
       }
@@ -975,7 +1371,7 @@ export default function DashboardApp() {
     if (opts?.reasonNotice) {
       sessionStorage.setItem("shiftEndNotice", opts.reasonNotice);
     }
-    if (uid) consumeOfficePinVerification(uid, localYmd());
+    if (uid) consumeOfficePinVerification(uid, cairoYmd(new Date(nowMs)));
     sessionStorage.removeItem("mft_office_verified_date");
     sessionStorage.removeItem("workerLoginTime");
     sessionStorage.removeItem("workerShiftMode");
@@ -986,7 +1382,7 @@ export default function DashboardApp() {
       signOut(fb.auth).catch(() => {});
     }
     window.location.href = "/";
-  }, [teardownListeners, uid, policyEarlyGate]);
+  }, [teardownListeners, uid, policyEarlyGate, getServerNowMs]);
 
   /** Resolves the HR-POL-2026 smart clock-out alert. */
   const onSmartChoice = useCallback(
@@ -1224,7 +1620,7 @@ export default function DashboardApp() {
 
     setOvertimeSubmitting(true);
     try {
-      const todayStr = localYmd();
+      const todayStr = cairoYmd(new Date(getServerNowMs()));
       await submitException(fb.db, {
         workerId: uid,
         workerName: `${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() || (profile.email ?? "Worker"),
@@ -1236,12 +1632,31 @@ export default function DashboardApp() {
         supportingEvidence: null,
       });
 
-      const newTotalOt = overtimeMinutes + requestedMins;
+      const newTotalOt = overtimeMinutesRef.current + requestedMins;
+      const stdHours = hrSettingsRef.current.standardHours || 8;
       setOvertimeMinutes(newTotalOt);
-      sessionStorage.setItem("workerOvertimeMinutes", String(newTotalOt));
+      overtimeMinutesRef.current = newTotalOt;
+      try {
+        sessionStorage.setItem("workerOvertimeMinutes", String(newTotalOt));
+      } catch {
+        /* ignore */
+      }
 
-      // Reset warnings & close modals
-      shiftWarningGivenRef.current = false;
+      const ws = sessionRef.current;
+      if (ws?.isActive) {
+        await updateSessionOvertime(fb.db, ws.id, newTotalOt, stdHours).catch(() => {});
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                standardHours: stdHours,
+                overtimeMinutes: newTotalOt,
+                allowedShiftMs: computeAllowedShiftMs(stdHours, newTotalOt),
+              }
+            : prev,
+        );
+      }
+
       setShiftCompletedModalOpen(false);
       setShowOvertimeForm(false);
       setIsProactiveOvertimeOpen(false);
@@ -1257,9 +1672,250 @@ export default function DashboardApp() {
     } finally {
       setOvertimeSubmitting(false);
     }
-  }, [uid, profile, overtimeMinutes]);
+  }, [uid, profile, getServerNowMs]);
 
-  /** Session duration display + Firebase sync + 8h shift limit + warning + 2h check-in (10m early window) */
+  /**
+   * Syncs today's non-rejected overtime requests from Firestore `exceptionRequests`
+   * into both local state and `workSessions/{id}` so all devices and server cron stay aligned
+   * (and rejected overtime requests stop extending the shift).
+   */
+  useEffect(() => {
+    if (!uid || exceptionsLoading) return;
+    const ws = sessionRef.current;
+    const sessionOt = ws?.date === todayCairoYmd ? ws.overtimeMinutes : 0;
+    const resolvedOt = resolveTodayOvertimeMinutes(todayCairoYmd, exceptions, sessionOt);
+
+    if (resolvedOt !== overtimeMinutesRef.current) {
+      setOvertimeMinutes(resolvedOt);
+      overtimeMinutesRef.current = resolvedOt;
+      try {
+        sessionStorage.setItem("workerOvertimeMinutes", String(resolvedOt));
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const fb = getFirebase();
+    if (fb && ws?.isActive && ws.date === todayCairoYmd && resolvedOt !== (ws.overtimeMinutes ?? 0)) {
+      const stdHours = hrSettingsRef.current.standardHours || 8;
+      void updateSessionOvertime(fb.db, ws.id, resolvedOt, stdHours).catch(() => {});
+    }
+  }, [uid, exceptions, exceptionsLoading, todayCairoYmd, session?.id, session?.overtimeMinutes]);
+
+  /**
+   * Authoritative shift lifecycle evaluator — called on 1s ticks AND immediately on
+   * visibility/focus wake BEFORE syncing so overdue shifts auto clock out cleanly with
+   * capped hours and NEVER fire a stale 2-hour check-in alert after shift end.
+   * Returns `true` if auto clock-out was triggered (caller must skip `syncWorkSession`).
+   */
+  const runShiftLifecycleCheck = useCallback(
+    (nowMs: number): boolean => {
+      const fb = getFirebase();
+      const ws = sessionRef.current;
+      if (!fb || !uid || !ws?.isActive || loggingOutRef.current) return false;
+
+      const currentCairoDay = cairoYmd(new Date(nowMs));
+      if (currentCairoDay !== todayCairoYmd) {
+        setTodayCairoYmd(currentCairoDay);
+      }
+
+      const effHr = hrSettingsRef.current;
+      const effPolicy = policyRef.current.cfg;
+      const effOt = Math.max(0, overtimeMinutesRef.current);
+      const graceMs =
+        typeof effHr.autoClockOutGraceMinutes === "number" &&
+        Number.isFinite(effHr.autoClockOutGraceMinutes) &&
+        effHr.autoClockOutGraceMinutes >= 0
+          ? effHr.autoClockOutGraceMinutes * 60_000
+          : DEFAULT_AUTO_CLOCK_OUT_GRACE_MS;
+
+      const authoritativeCheckInMs =
+        lastCheckInTimeRef.current > 0 ? lastCheckInTimeRef.current : ws.segmentStart.getTime();
+
+      const ev = evaluateShiftLifecycle(
+        {
+          date: ws.date,
+          isActive: ws.isActive,
+          startTimeMs: ws.startTime.getTime(),
+          segmentStartMs: ws.segmentStart.getTime(),
+          priorMs: ws.priorMs,
+          presenceStatus: ws.presenceStatus,
+          lastActiveCheckAtMs: authoritativeCheckInMs,
+          standardHours: ws.standardHours ?? effHr.standardHours ?? 8,
+          overtimeMinutes: effOt,
+          allowedShiftMs: ws.allowedShiftMs,
+          checkInNotifiedForAtMs: ws.checkInNotifiedForAtMs,
+          idleNotifiedForAtMs: ws.idleNotifiedForAtMs,
+          shiftWarningNotifiedForMs: ws.shiftWarningNotifiedForMs,
+          shiftCompleteNotifiedForMs: ws.shiftCompleteNotifiedForMs,
+          autoClockOutNotifiedAtMs: ws.autoClockOutNotifiedAtMs,
+        },
+        {
+          nowMs,
+          todayCairoYmd: currentCairoDay,
+          standardHours: effHr.standardHours || 8,
+          overtimeMinutes: effOt,
+          autoClockOutGraceMs: graceMs,
+          policy2026Enabled: effHr.policy2026Enabled,
+          shiftStartTime: effHr.shiftStartTime,
+          lateCutoffTime: effPolicy.lateCutoffTime,
+        },
+      );
+
+      const p = profileRef.current;
+      const wName = `${p?.firstName ?? ""} ${p?.lastName ?? ""}`.trim() || (p?.email ?? uid);
+
+      // Priority 1 & 2: Auto clock-out (past-day unclosed OR shift limit + grace reached)
+      if (ev.action === "auto_clock_out") {
+        // Allow up to 5 extra minutes ONLY while the worker is actively typing in the visible overtime form
+        const typingOvertimeOnScreen =
+          ev.autoClockOutReason === "shift_limit_reached" &&
+          showOvertimeFormRef.current &&
+          typeof document !== "undefined" &&
+          document.visibilityState === "visible" &&
+          nowMs < ev.autoClockOutDeadlineMs + 5 * 60_000;
+
+        if (!typingOvertimeOnScreen) {
+          void executeAutoClockOut(ws, {
+            userId: uid,
+            workerName: wName,
+            reason: ev.autoClockOutReason ?? "shift_limit_reached",
+            cappedLogoutMs: ev.cappedLogoutMs,
+            cappedTotalWorkTimeMs: ev.cappedTotalWorkTimeMs,
+            shouldSendPush: ev.shouldSendAutoClockOutPush,
+          });
+          return true;
+        }
+        return false;
+      }
+
+      // Priority 3: Shift limit reached — show wall-clock countdown & suppress 2h check-in
+      if (ev.action === "shift_complete") {
+        stopContinuousCheckInAlarm();
+        if (checkInModalAutoOpenedRef.current) {
+          checkInModalAutoOpenedRef.current = false;
+          setCheckInModalOpen(false);
+        }
+        setAutoLogoutSeconds(ev.autoClockOutSecondsRemaining);
+        if (!shiftCompletedModalOpenRef.current) {
+          setShiftCompletedModalOpen(true);
+          playTerminalBeep();
+        }
+        const dedupKey = `shift_complete:${ws.id}:${ev.allowedMs}`;
+        if (ev.shouldSendShiftCompletePush && !notifInFlightRef.current.has(dedupKey)) {
+          notifInFlightRef.current.add(dedupKey);
+          if (sessionRef.current) {
+            sessionRef.current = { ...sessionRef.current, shiftCompleteNotifiedForMs: ev.allowedMs };
+          }
+          void markSessionNotificationSent(fb.db, ws.id, { shiftCompleteNotifiedForMs: ev.allowedMs }).catch(() => {});
+          void dispatchSelfNotification({
+            recipientUid: uid,
+            title: "Shift Complete — Clock Out Required 🏁",
+            body: "انتهت ساعات الشيفت المطلوبة. سجّل الانصراف الآن أو اطلب وقتًا إضافيًا (Overtime) قبل الانصراف التلقائي.",
+            tab: "time",
+            tag: `mft-shift-complete-${ws.id}-${ev.allowedMs}`,
+            topic: `shift_done_${ws.date.replace(/-/g, "")}`,
+            urgent: true,
+          });
+        }
+        return false;
+      }
+
+      // Priority 4: 15-minute warning before shift end — suppress 2h check-in renewal prompt
+      if (ev.action === "shift_warning_15m") {
+        stopContinuousCheckInAlarm();
+        if (checkInModalAutoOpenedRef.current) {
+          checkInModalAutoOpenedRef.current = false;
+          setCheckInModalOpen(false);
+        }
+        if (shiftCompletedModalOpenRef.current) {
+          setShiftCompletedModalOpen(false);
+        }
+        const dedupKey = `shift_warn:${ws.id}:${ev.allowedMs}`;
+        if (ev.shouldSendWarningPush && !notifInFlightRef.current.has(dedupKey)) {
+          notifInFlightRef.current.add(dedupKey);
+          if (sessionRef.current) {
+            sessionRef.current = { ...sessionRef.current, shiftWarningNotifiedForMs: ev.allowedMs };
+          }
+          playTerminalBeep();
+          toast.warning("15 minutes left in your shift", {
+            description: "Wrap up, or request overtime if you need to keep going.",
+            duration: 9000,
+            action: { label: "Request overtime", onClick: () => openOvertime() },
+          });
+          void markSessionNotificationSent(fb.db, ws.id, { shiftWarningNotifiedForMs: ev.allowedMs }).catch(() => {});
+          void dispatchSelfNotification({
+            recipientUid: uid,
+            title: "15 minutes left in your shift ⏰",
+            body: "متبقي ١٥ دقيقة على نهاية الشيفت — استعد لتسجيل الانصراف أو اطلب وقتًا إضافيًا.",
+            tab: "time",
+            tag: `mft-shift-15m-${ws.id}-${ev.allowedMs}`,
+            topic: `shift_15m_${ws.date.replace(/-/g, "")}`,
+            urgent: true,
+          });
+        }
+        return false;
+      }
+
+      // Priority 5: Active-shift 2-hour check-in cycle (strictly >15m before shift end)
+      if (ev.action === "checkin_due") {
+        if (shiftCompletedModalOpenRef.current) {
+          setShiftCompletedModalOpen(false);
+        }
+        checkInModalAutoOpenedRef.current = true;
+        setCheckInModalOpen(true);
+        setCheckInSecondsRemaining(ev.checkInSecondsRemaining);
+
+        const checkInKey = `checkin:${ws.id}:${ev.lastCheckInMs}`;
+        if (ev.shouldSendCheckInPush && !notifInFlightRef.current.has(checkInKey)) {
+          notifInFlightRef.current.add(checkInKey);
+          if (sessionRef.current) {
+            sessionRef.current = { ...sessionRef.current, checkInNotifiedForAtMs: ev.lastCheckInMs };
+          }
+          void markSessionNotificationSent(fb.db, ws.id, { checkInNotifiedForAtMs: ev.lastCheckInMs }).catch(() => {});
+          void dispatchSelfNotification({
+            recipientUid: uid,
+            title: "🔔 موعد تأكيد الحضور الدوري (مهلة ١٠ دقائق)",
+            body: "يتبقى ١٠ دقائق على نهاية الساعتين — ادخل الآن لتأكيد الحضور لساعتين كمان وإيقاف التنبيه.",
+            tab: "time",
+            tag: `mft-checkin-${ws.id}-${ev.lastCheckInMs}`,
+            topic: `checkin_${ws.date.replace(/-/g, "")}`,
+            urgent: true,
+          });
+        }
+
+        const idleKey = `idle:${ws.id}:${ev.lastCheckInMs}`;
+        if (ev.shouldMarkIdle && !notifInFlightRef.current.has(idleKey)) {
+          notifInFlightRef.current.add(idleKey);
+          setIsWorkerIdle(true);
+          if (sessionRef.current) {
+            sessionRef.current = {
+              ...sessionRef.current,
+              presenceStatus: "idle",
+              idleNotifiedForAtMs: ev.lastCheckInMs,
+            };
+          }
+          void markSessionIdle(fb.db, ws.id, uid, wName, ev.lastCheckInMs).catch(() => {});
+        }
+        return false;
+      }
+
+      // Priority 6: Normal active shift
+      if (checkInModalAutoOpenedRef.current) {
+        checkInModalAutoOpenedRef.current = false;
+        stopContinuousCheckInAlarm();
+        setCheckInModalOpen(false);
+        setIsWorkerIdle(false);
+      }
+      if (shiftCompletedModalOpenRef.current) {
+        setShiftCompletedModalOpen(false);
+      }
+      return false;
+    },
+    [uid, todayCairoYmd, dispatchSelfNotification, executeAutoClockOut],
+  );
+
+  /** Session duration display + capped Firebase sync + unified shift lifecycle evaluation */
   useEffect(() => {
     if (!uid || shiftMode !== "clocked-in") return;
 
@@ -1270,220 +1926,191 @@ export default function DashboardApp() {
       const fb = getFirebase();
       const ws = sessionRef.current;
       if (!ws?.isActive) return;
-      const now = Date.now();
-      if (fb) {
-        if (now - lastSyncRef.current > 15000) {
-          lastSyncRef.current = now;
-          syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
-        }
-      }
 
-      // 2-hour check-in cycle: opens 10 minutes early before the end of the 2 hours (at 1h 50m)
-      const elapsedSinceCheckIn = Math.max(0, now - lastCheckInTimeRef.current);
-      if (elapsedSinceCheckIn >= CHECKIN_TRIGGER_MS) {
-        const msUntilEnd = Math.max(0, CHECKIN_CYCLE_MS - elapsedSinceCheckIn);
-        const secsLeft = Math.ceil(msUntilEnd / 1000);
-        setCheckInModalOpen(true);
-        setCheckInSecondsRemaining(secsLeft);
+      const nowMs = getServerNowMs();
+      const autoClockedOut = runShiftLifecycleCheck(nowMs);
+      if (autoClockedOut) return;
 
-        if (!checkInNotifiedRef.current) {
-          checkInNotifiedRef.current = true;
-          void showBackgroundNotification({
-            title: "🔔 موعد تأكيد الحضور الدوري (مهلة ١٠ دقائق)",
-            body: "يتبقى ١٠ دقائق على نهاية الساعتين — ادخل الآن لتأكيد الحضور لساعتين كمان وإيقاف التنبيه.",
-            tab: "time",
-            urgent: true,
-          });
-          if (fb && uid) {
-            void sendWebPushToWorkers(fb.db, {
-              recipientUids: [uid],
-              title: "🔔 موعد تأكيد الحضور الدوري (مهلة ١٠ دقائق)",
-              body: "يتبقى ١٠ دقائق على نهاية الساعتين — ادخل الآن لتأكيد الحضور لساعتين كمان وإيقاف التنبيه.",
-              tab: "time",
-              urgent: true,
-            });
-          }
-        }
-
-        if (secsLeft <= 0 && !isWorkerIdle) {
-          setIsWorkerIdle(true);
-          if (fb && uid) {
-            const wName =
-              `${profile?.firstName ?? ""} ${profile?.lastName ?? ""}`.trim() || (profile?.email ?? uid);
-            void markSessionIdle(fb.db, ws.id, uid, wName);
-          }
-        }
-      }
-
-      const elapsedMs = workedMs(ws);
-      const allowedMs = SHIFT_MS + overtimeMinutes * 60 * 1000;
-
-      // 15-minute advance warning
-      const warningThresholdMs = allowedMs - 15 * 60 * 1000;
-      if (elapsedMs >= warningThresholdMs && elapsedMs < allowedMs && !shiftWarningGivenRef.current) {
-        shiftWarningGivenRef.current = true;
-        playTerminalBeep();
-        toast.warning("15 minutes left in your shift", {
-          description: "Wrap up, or request overtime if you need to keep going.",
-          duration: 9000,
-          action: { label: "Request overtime", onClick: () => openOvertime() },
-        });
-        void showBackgroundNotification({
-          title: "15 minutes left in your shift ⏰",
-          body: "Wrap up, or request overtime if you need to keep going.",
-          tab: "time",
-          urgent: true,
-        });
-        if (fb && uid) {
-          void sendWebPushToWorkers(fb.db, {
-            recipientUids: [uid],
-            title: "15 minutes left in your shift ⏰",
-            body: "Wrap up, or request overtime if you need to keep going.",
-            tab: "time",
-            urgent: true,
-          });
-        }
-      }
-
-      // 8-hour / allowed limit reached!
-      if (elapsedMs >= allowedMs && !shiftCompletedModalOpen) {
-        playTerminalBeep();
-        setShiftCompletedModalOpen(true);
-        setAutoLogoutSeconds(120);
-        void showBackgroundNotification({
-          title: "Shift Complete — Clock Out Required 🏁",
-          body: "Your shift has reached the limit. Open MFT to clock out or request overtime.",
-          tab: "time",
-          urgent: true,
-        });
-        if (fb && uid) {
-          void sendWebPushToWorkers(fb.db, {
-            recipientUids: [uid],
-            title: "Shift Complete — Clock Out Required 🏁",
-            body: "Your shift has reached the limit. Open MFT to clock out or request overtime.",
-            tab: "time",
-            urgent: true,
-          });
-        }
+      if (fb && nowMs - lastSyncRef.current > 15_000) {
+        lastSyncRef.current = nowMs;
+        const maxAllowedMs = computeAllowedShiftMs(
+          hrSettingsRef.current.standardHours || 8,
+          overtimeMinutesRef.current,
+        );
+        syncWorkSession(fb.db, ws, { nowMs, maxTotalWorkTimeMs: maxAllowedMs })
+          .then(() => setLastSyncAt(new Date()))
+          .catch(() => {});
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [uid, profile, shiftMode, overtimeMinutes, shiftCompletedModalOpen, isWorkerIdle]);
+  }, [uid, shiftMode, getServerNowMs, runShiftLifecycleCheck]);
 
-  /** Real-time cross-device / cross-tab shift synchronization for today's workSession. */
+  /** Real-time cross-device / cross-tab shift synchronization (auto-rotates across Cairo midnight). */
   useEffect(() => {
     if (!uid) return;
     const fb = getFirebase();
     if (!fb) return;
 
     const unsub = registerUnsub(
-      subscribeTodayWorkSession(fb.db, uid, (remote) => {
-        if (loggingOutRef.current) return;
-        const todayStr = localYmd();
+      subscribeTodayWorkSession(
+        fb.db,
+        uid,
+        (remote) => {
+          if (loggingOutRef.current) return;
 
-        if (remote?.state.isActive) {
-          const rState = remote.state;
-          setSession((prev) => {
-            if (
-              prev &&
-              prev.id === rState.id &&
-              prev.isActive === true &&
-              prev.startTime.getTime() === rState.startTime.getTime() &&
-              prev.segmentStart.getTime() === rState.segmentStart.getTime() &&
-              prev.priorMs === rState.priorMs
-            ) {
-              return prev;
-            }
-            return rState;
-          });
-          if (remote.lastCheckInMs > lastCheckInTimeRef.current) {
-            lastCheckInTimeRef.current = remote.lastCheckInMs;
-            try {
-              sessionStorage.setItem("workerLastCheckInTime", String(remote.lastCheckInMs));
-            } catch {
-              /* ignore */
-            }
-          }
-          setShiftMode((prevMode) => {
-            if (prevMode !== "clocked-in") {
-              setShowShiftChoiceModal(false);
-              setOutsideLocationModalOpen(false);
+          if (remote?.state.isActive) {
+            const rState = remote.state;
+            setSession((prev) => {
+              if (
+                prev &&
+                prev.id === rState.id &&
+                prev.isActive === true &&
+                prev.startTime.getTime() === rState.startTime.getTime() &&
+                prev.segmentStart.getTime() === rState.segmentStart.getTime() &&
+                prev.priorMs === rState.priorMs &&
+                prev.overtimeMinutes === rState.overtimeMinutes &&
+                prev.presenceStatus === rState.presenceStatus &&
+                prev.checkInNotifiedForAtMs === rState.checkInNotifiedForAtMs &&
+                prev.idleNotifiedForAtMs === rState.idleNotifiedForAtMs &&
+                prev.shiftWarningNotifiedForMs === rState.shiftWarningNotifiedForMs &&
+                prev.shiftCompleteNotifiedForMs === rState.shiftCompleteNotifiedForMs
+              ) {
+                return prev;
+              }
+              return rState;
+            });
+
+            if (typeof rState.overtimeMinutes === "number" && rState.overtimeMinutes !== overtimeMinutesRef.current) {
+              setOvertimeMinutes(rState.overtimeMinutes);
+              overtimeMinutesRef.current = rState.overtimeMinutes;
               try {
-                sessionStorage.setItem("workerShiftMode", "clocked-in");
-                sessionStorage.setItem("mft_office_verified_date", todayStr);
-                sessionStorage.setItem("workerLoginTime", rState.startTime.toISOString());
+                sessionStorage.setItem("workerOvertimeMinutes", String(rState.overtimeMinutes));
               } catch {
                 /* ignore */
               }
             }
-            return "clocked-in";
-          });
-        } else if (remote && !remote.state.isActive) {
-          // If the worker clocked out on another device/tab, stop the active timer here too
-          if (sessionRef.current?.isActive) {
-            stopContinuousCheckInAlarm();
-            setCheckInModalOpen(false);
-            setIsWorkerIdle(false);
-            setShiftCompletedModalOpen(false);
-            setSession(remote.state);
-            setShiftMode("view-only");
-            try {
-              sessionStorage.setItem("workerShiftMode", "view-only");
-              sessionStorage.removeItem("mft_office_verified_date");
-              sessionStorage.removeItem("workerLoginTime");
-            } catch {
-              /* ignore */
+
+            // Always sync authoritative Firestore check-in timestamp (and close alarm/modal if confirmed on Device 2)
+            if (remote.lastCheckInMs > 0) {
+              const confirmedOnOtherDevice =
+                lastCheckInTimeRef.current > 0 && remote.lastCheckInMs > lastCheckInTimeRef.current;
+              lastCheckInTimeRef.current = remote.lastCheckInMs;
+              try {
+                sessionStorage.setItem("workerLastCheckInTime", String(remote.lastCheckInMs));
+              } catch {
+                /* ignore */
+              }
+              if (confirmedOnOtherDevice) {
+                stopContinuousCheckInAlarm();
+                checkInModalAutoOpenedRef.current = false;
+                setCheckInModalOpen(false);
+                setIsWorkerIdle(false);
+                setCheckInSecondsRemaining(CHECKIN_EARLY_WINDOW_SECONDS);
+              }
             }
-          } else if (!sessionRef.current) {
-            setSession(remote.state);
+
+            setShiftMode((prevMode) => {
+              if (prevMode !== "clocked-in") {
+                setShowShiftChoiceModal(false);
+                setOutsideLocationModalOpen(false);
+                try {
+                  sessionStorage.setItem("workerShiftMode", "clocked-in");
+                  sessionStorage.setItem("mft_office_verified_date", todayCairoYmd);
+                  sessionStorage.setItem("workerLoginTime", rState.startTime.toISOString());
+                } catch {
+                  /* ignore */
+                }
+              }
+              return "clocked-in";
+            });
+          } else if (remote && !remote.state.isActive) {
+            // If clocked out on another device/tab or by server cron, stop timers/alarms immediately
+            if (sessionRef.current?.isActive) {
+              stopContinuousCheckInAlarm();
+              checkInModalAutoOpenedRef.current = false;
+              setCheckInModalOpen(false);
+              setIsWorkerIdle(false);
+              setShiftCompletedModalOpen(false);
+              setShowOvertimeForm(false);
+              setSession(remote.state);
+              setShiftMode("view-only");
+              try {
+                sessionStorage.setItem("workerShiftMode", "view-only");
+                sessionStorage.removeItem("mft_office_verified_date");
+                sessionStorage.removeItem("workerLoginTime");
+                sessionStorage.removeItem("workerLastCheckInTime");
+                sessionStorage.removeItem("workerOvertimeMinutes");
+              } catch {
+                /* ignore */
+              }
+              if (remote.state.autoClockedOut) {
+                toast.info("تم تسجيل الانصراف تلقائيًا · Auto Clocked Out", {
+                  description: `تم إنهاء الشيفت تلقائيًا (${formatHM(remote.state.priorMs)} مسجلة).`,
+                  duration: 8000,
+                });
+              }
+            } else if (!sessionRef.current) {
+              setSession(remote.state);
+            }
           }
-        }
-      }),
+        },
+        todayCairoYmd,
+      ),
     );
     return () => unsub();
-  }, [uid, registerUnsub]);
+  }, [uid, todayCairoYmd, registerUnsub]);
 
-  /** Best-effort save when the tab is hidden, closed, or brought back to foreground so hours aren't lost. */
+  /**
+   * Wake & visibility reconciliation:
+   * - On wake (`visible` / `focus`): re-sync server clock, evaluate shift lifecycle FIRST
+   *   (auto-clocking-out overdue shifts BEFORE any sync so hours never inflate and 2h check-in never fires late).
+   * - On hide / close (`hidden` / `pagehide`): flush capped elapsed work time to Firestore.
+   */
   useEffect(() => {
     if (shiftMode !== "clocked-in") return;
-    const flush = () => {
+
+    const handleWakeOrFlush = (isWake: boolean) => {
       const fb = getFirebase();
       const ws = sessionRef.current;
-      if (fb && ws?.isActive && !loggingOutRef.current) {
-        lastSyncRef.current = Date.now();
-        syncWorkSession(fb.db, ws).then(() => setLastSyncAt(new Date())).catch(() => {});
+      if (!fb || !ws?.isActive || loggingOutRef.current) return;
+
+      const run = (nowMs: number) => {
+        const autoClosed = runShiftLifecycleCheck(nowMs);
+        if (autoClosed) return;
+        const latestWs = sessionRef.current;
+        if (!latestWs?.isActive) return;
+        lastSyncRef.current = nowMs;
+        const maxAllowedMs = computeAllowedShiftMs(
+          hrSettingsRef.current.standardHours || 8,
+          overtimeMinutesRef.current,
+        );
+        syncWorkSession(fb.db, latestWs, { nowMs, maxTotalWorkTimeMs: maxAllowedMs })
+          .then(() => setLastSyncAt(new Date()))
+          .catch(() => {});
+      };
+
+      if (isWake) {
+        void syncServerClock().then((nowMs) => run(nowMs));
+      } else {
+        run(getServerNowMs());
       }
     };
+
     const onVis = () => {
-      flush();
+      handleWakeOrFlush(document.visibilityState === "visible");
     };
+    const onFocus = () => handleWakeOrFlush(true);
+    const onPageHide = () => handleWakeOrFlush(false);
+
     document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("focus", flush);
-    window.addEventListener("pagehide", flush);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pagehide", onPageHide);
     return () => {
       document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("focus", flush);
-      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pagehide", onPageHide);
     };
-  }, [shiftMode]);
-
-  /** Auto clock-out countdown when the shift-complete modal is up and ignored. */
-  useEffect(() => {
-    if (!shiftCompletedModalOpen || showOvertimeForm) return;
-
-    const timer = window.setInterval(() => {
-      setAutoLogoutSeconds((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(timer);
-          void clockOut({ silent: true, reason: "Shift complete — clocked out automatically" });
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => window.clearInterval(timer);
-  }, [shiftCompletedModalOpen, showOvertimeForm, clockOut]);
+  }, [shiftMode, syncServerClock, getServerNowMs, runShiftLifecycleCheck]);
 
   /** Escape closes the overtime dialogs. */
   useEffect(() => {
@@ -1503,14 +2130,30 @@ export default function DashboardApp() {
     setIsProactiveOvertimeOpen(true);
   }
 
-  /** Service Worker notification click routing + clear app badge when foregrounded */
+  /** Service Worker notification click routing (handles `tab`, `taskId`, and `url`) + clear app badge */
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onSwMessage = (ev: MessageEvent) => {
       const data = ev.data;
       if (data && data.type === "MFT_NOTIFICATION_CLICK") {
-        if (data.tab && TAB_IDS.includes(data.tab as Tab)) {
-          setTab(data.tab as Tab);
+        let targetTab = data.tab as Tab | null;
+        if (!targetTab && typeof data.url === "string") {
+          try {
+            const parsed = new URL(data.url, window.location.origin);
+            const urlTab = parsed.searchParams.get("tab") as Tab | null;
+            if (urlTab && TAB_IDS.includes(urlTab)) targetTab = urlTab;
+          } catch {
+            /* ignore */
+          }
+        }
+        if (targetTab && TAB_IDS.includes(targetTab)) {
+          setTab(targetTab);
+        }
+        if (data.taskId && typeof data.taskId === "string") {
+          const url = new URL(window.location.href);
+          url.searchParams.set("task", data.taskId);
+          window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+          setTab("tasks");
         }
       }
     };
@@ -1549,12 +2192,16 @@ export default function DashboardApp() {
                 description: fresh.length > 1 ? `+${fresh.length - 1} more` : fresh[0].message?.slice(0, 120),
                 action: { label: "View", onClick: () => setTab("alerts") },
               });
-              void showBackgroundNotification({
-                title: fresh[0].title || "New HR notice",
-                body: fresh[0].message?.slice(0, 140) || "You have a new notice from HR.",
-                tab: "alerts",
-                urgent: fresh[0].priority === "high" || fresh[0].type === "urgent" || fresh[0].type === "penalty",
-              });
+              if (document.visibilityState !== "visible") {
+                void showBackgroundNotification({
+                  title: fresh[0].title || "New HR notice",
+                  body: fresh[0].message?.slice(0, 140) || "You have a new notice from HR.",
+                  tab: "alerts",
+                  tag: `mft-alert-${fresh[0].id}`,
+                  dedupe: true,
+                  urgent: fresh[0].priority === "high" || fresh[0].type === "urgent" || fresh[0].type === "penalty",
+                });
+              }
             }
           }
           known = new Set(rows.map((r) => r.id));
@@ -1595,11 +2242,15 @@ export default function DashboardApp() {
                   description: desc,
                   action: { label: "View", onClick: () => setTab("exceptions") },
                 });
-                void showBackgroundNotification({
-                  title: `${exceptionLabel(r)} ${now}`,
-                  body: desc,
-                  tab: "exceptions",
-                });
+                if (document.visibilityState !== "visible") {
+                  void showBackgroundNotification({
+                    title: `${exceptionLabel(r)} ${now}`,
+                    body: desc,
+                    tab: "exceptions",
+                    tag: `mft-exc-${r.id}-${now}`,
+                    dedupe: true,
+                  });
+                }
               }
             });
           }
@@ -1656,7 +2307,15 @@ export default function DashboardApp() {
               description: desc,
               action: { label: "View", onClick: () => setTab("profile") },
             });
-            void showBackgroundNotification({ title: label, body: desc, tab: "profile" });
+            if (document.visibilityState !== "visible") {
+              void showBackgroundNotification({
+                title: label,
+                body: desc,
+                tab: "profile",
+                tag: `mft-adj-${fresh[0].id}`,
+                dedupe: true,
+              });
+            }
           }
         }
         known = new Set(rows.map((r) => r.id));
@@ -1694,11 +2353,15 @@ export default function DashboardApp() {
                     description: `"${titleText}" was pre-approved! Upload the invoice when ready.`,
                     action: { label: "Open", onClick: () => setTab("expenses") },
                   });
-                  void showBackgroundNotification({
-                    title: "Purchase Pre-Approved ✓",
-                    body: `"${titleText}" was pre-approved! Upload the invoice when ready.`,
-                    tab: "expenses",
-                  });
+                  if (document.visibilityState !== "visible") {
+                    void showBackgroundNotification({
+                      title: "Purchase Pre-Approved ✓",
+                      body: `"${titleText}" was pre-approved! Upload the invoice when ready.`,
+                      tab: "expenses",
+                      tag: `mft-reimb-${d.id}-${stg}`,
+                      dedupe: true,
+                    });
+                  }
                 } else if (stg === "approved") {
                   playTerminalBeep();
                   const isInstant = data.payoutMethod === "instant_transfer";
@@ -1712,23 +2375,31 @@ export default function DashboardApp() {
                     description: msgBody,
                     action: { label: "عرض", onClick: () => setTab("expenses") },
                   });
-                  void showBackgroundNotification({
-                    title: msgTitle,
-                    body: msgBody,
-                    tab: "expenses",
-                  });
+                  if (document.visibilityState !== "visible") {
+                    void showBackgroundNotification({
+                      title: msgTitle,
+                      body: msgBody,
+                      tab: "expenses",
+                      tag: `mft-reimb-${d.id}-${stg}`,
+                      dedupe: true,
+                    });
+                  }
                 } else if (stg === "rejected") {
                   playTerminalBeep({ urgent: true });
                   toast.error("Reimbursement Rejected", {
                     description: `"${titleText}": ${String(data.adminNote || data.rejectionReason || "See details in Expenses tab.")}`,
                     action: { label: "Open", onClick: () => setTab("expenses") },
                   });
-                  void showBackgroundNotification({
-                    title: "Reimbursement Rejected",
-                    body: `"${titleText}": ${String(data.adminNote || data.rejectionReason || "See details in Expenses tab.")}`,
-                    tab: "expenses",
-                    urgent: true,
-                  });
+                  if (document.visibilityState !== "visible") {
+                    void showBackgroundNotification({
+                      title: "Reimbursement Rejected",
+                      body: `"${titleText}": ${String(data.adminNote || data.rejectionReason || "See details in Expenses tab.")}`,
+                      tab: "expenses",
+                      tag: `mft-reimb-${d.id}-${stg}`,
+                      dedupe: true,
+                      urgent: true,
+                    });
+                  }
                 }
               }
             }
@@ -1859,13 +2530,31 @@ export default function DashboardApp() {
             description: desc,
             action: open,
           });
-          void showBackgroundNotification({ title, body: desc, tab: "tasks" });
+          if (document.visibilityState !== "visible") {
+            void showBackgroundNotification({
+              title,
+              body: desc,
+              tab: "tasks",
+              taskId: added.length === 1 ? added[0]!.id : undefined,
+              tag: `mft-task-add-${added[0]!.id}`,
+              dedupe: true,
+            });
+          }
         }
         approved.forEach((d) => {
           playTerminalBeep();
           const desc = String(d.data().title ?? "");
           toast.success("Task approved 🎉", { description: desc, action: open });
-          void showBackgroundNotification({ title: "Task approved 🎉", body: desc, tab: "tasks" });
+          if (document.visibilityState !== "visible") {
+            void showBackgroundNotification({
+              title: "Task approved 🎉",
+              body: desc,
+              tab: "tasks",
+              taskId: d.id,
+              tag: `mft-task-ok-${d.id}`,
+              dedupe: true,
+            });
+          }
         });
         sentBack.forEach((d) => {
           playTerminalBeep({ urgent: true });
@@ -1875,7 +2564,17 @@ export default function DashboardApp() {
             action: open,
             duration: 8000,
           });
-          void showBackgroundNotification({ title: "Changes requested", body: desc, tab: "tasks", urgent: true });
+          if (document.visibilityState !== "visible") {
+            void showBackgroundNotification({
+              title: "Changes requested",
+              body: desc,
+              tab: "tasks",
+              taskId: d.id,
+              tag: `mft-task-rev-${d.id}`,
+              dedupe: true,
+              urgent: true,
+            });
+          }
         });
       }
 
@@ -1918,12 +2617,16 @@ export default function DashboardApp() {
                 description: `${n.taskTitle}: ${n.messagePreview}`,
                 action: { label: "View", onClick: () => setTab("tasks") },
               });
-              void showBackgroundNotification({
-                title: `Message from ${n.senderName}`,
-                body: `${n.taskTitle}: ${n.messagePreview}`,
-                tab: "tasks",
-                taskId: n.taskId,
-              });
+              if (document.visibilityState !== "visible") {
+                void showBackgroundNotification({
+                  title: `Message from ${n.senderName}`,
+                  body: `${n.taskTitle}: ${n.messagePreview}`,
+                  tab: "tasks",
+                  taskId: n.taskId,
+                  tag: `mft-chat-${n.id}`,
+                  dedupe: true,
+                });
+              }
             }
           }
         }
@@ -2032,7 +2735,7 @@ export default function DashboardApp() {
       );
       if (!permVerdict.ok) {
         toast.error("لا يمكن تقديم طلب الإذن الشهري", {
-          description: permVerdict.reasonAr,
+          description: permVerdict.reasonAr ?? undefined,
           duration: 9000,
         });
         return;
@@ -2179,12 +2882,21 @@ export default function DashboardApp() {
         leaveDays: isLeave ? leaveDaysVal || 1 : null,
       });
 
-      const extendsToday = type === "overtime" && !!effectiveMinutes && exceptionDate === localYmd();
+      const extendsToday = type === "overtime" && !!effectiveMinutes && exceptionDate === todayCairoYmd;
       if (extendsToday && effectiveMinutes) {
-        const newOt = overtimeMinutes + effectiveMinutes;
+        const newOt = overtimeMinutesRef.current + effectiveMinutes;
+        const stdHours = hrSettingsRef.current.standardHours || 8;
         setOvertimeMinutes(newOt);
-        sessionStorage.setItem("workerOvertimeMinutes", String(newOt));
-        shiftWarningGivenRef.current = false;
+        overtimeMinutesRef.current = newOt;
+        try {
+          sessionStorage.setItem("workerOvertimeMinutes", String(newOt));
+        } catch {
+          /* ignore */
+        }
+        const activeWs = sessionRef.current;
+        if (activeWs?.isActive) {
+          void updateSessionOvertime(fb.db, activeWs.id, newOt, stdHours).catch(() => {});
+        }
       }
 
       form.reset();
@@ -2241,16 +2953,17 @@ export default function DashboardApp() {
   }
 
   const onShift = shiftMode === "clocked-in" && !!session?.isActive;
-  const durationMs = workedMs(session);
-  const allowedMs = (hrSettings.standardHours || 8) * 60 * 60 * 1000 + overtimeMinutes * 60 * 1000;
+  const nowServerMs = getServerNowMs();
+  const allowedMs = computeAllowedShiftMs(hrSettings.standardHours || 8, overtimeMinutes);
+  const durationMs = workedMs(session, nowServerMs, allowedMs);
   const shiftPct = Math.min(100, Math.round((durationMs / allowedMs) * 100));
   const remainingMs = Math.max(0, allowedMs - durationMs);
   const firstClockIn = session?.startTime ?? null;
 
-  // Real-time HR settings & policy evaluation
-  const todayYmd = localYmd();
+  // Real-time HR settings & policy evaluation (strictly in Africa/Cairo)
+  const todayYmd = todayCairoYmd;
   const todayHoliday = isDateHoliday(todayYmd, holidays);
-  const isTodayWeekend = (hrSettings.weekendDays || [5, 6]).includes(new Date().getDay());
+  const isTodayWeekend = (hrSettings.weekendDays || [5, 6]).includes(cairoDayOfWeek(todayYmd));
   const latenessInfo = firstClockIn
     ? evaluateWorkerLateness(firstClockIn, hrSettings)
     : {
@@ -2944,9 +3657,13 @@ export default function DashboardApp() {
                   </div>
                 </div>
 
-                {/* 2-Hour Check-In Cycle & 10-Minute Early Window Card */}
-                {(() => {
-                  const elapsedCheckIn = Math.max(0, Date.now() - lastCheckInTimeRef.current);
+                {/* 2-Hour Check-In Cycle & 10-Minute Early Window Card (only while >15m remain before shift end) */}
+                {remainingMs > 15 * 60 * 1000 && (() => {
+                  const baselineCheckInMs =
+                    lastCheckInTimeRef.current > 0
+                      ? lastCheckInTimeRef.current
+                      : (session?.segmentStart.getTime() ?? nowServerMs);
+                  const elapsedCheckIn = Math.max(0, nowServerMs - baselineCheckInMs);
                   const msUntil2hEnd = Math.max(0, CHECKIN_CYCLE_MS - elapsedCheckIn);
                   const inEarly10mWindow = elapsedCheckIn >= CHECKIN_TRIGGER_MS;
                   return (
@@ -2976,6 +3693,7 @@ export default function DashboardApp() {
                           type="button"
                           onClick={() => {
                             const secs = Math.max(60, Math.min(CHECKIN_EARLY_WINDOW_SECONDS, Math.ceil(msUntil2hEnd / 1000)));
+                            checkInModalAutoOpenedRef.current = false;
                             setCheckInSecondsRemaining(secs);
                             setCheckInModalOpen(true);
                           }}
@@ -2994,10 +3712,10 @@ export default function DashboardApp() {
 
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
                   <span className="inline-flex items-center rounded-full bg-zinc-100 px-3 py-1 font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    Started {firstClockIn ? firstClockIn.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—"}
+                    Started {firstClockIn ? formatCairoTime(firstClockIn) : "—"}
                   </span>
                   <span className="inline-flex items-center rounded-full bg-zinc-100 px-3 py-1 font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    Ends ~{new Date(Date.now() + remainingMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    Ends ~{formatCairoTime(new Date(nowServerMs + remainingMs))}
                   </span>
                   {overtimeMinutes > 0 && (
                     <span className="inline-flex items-center rounded-full bg-blue-50 px-3 py-1 font-bold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">

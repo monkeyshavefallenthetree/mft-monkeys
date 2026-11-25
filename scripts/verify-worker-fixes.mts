@@ -1,0 +1,833 @@
+/**
+ * Automated unit & integration test suite for MFT Monkeys Worker Portal:
+ *  1. Africa/Cairo timezone math (UTC midnight, DST transitions, day of week)
+ *  2. Pure shift lifecycle engine (exact 2h check-in inside shift, NEVER after shift / +6h late,
+ *     15m warning, wall-clock shift complete & auto clock-out cap, past-day unclosed, early arrival, OT)
+ *  3. Session multi-device consolidation, serverTimestamp local-echo protection & workedMs caps
+ *  4. HR-POL-2026 policy engine in Cairo time & permission validation
+ *  5. Push notifications end-to-end:
+ *     - `public/sw.js` executed in a simulated ServiceWorkerGlobalScope (`push`, `waitUntil`,
+ *       `requireInteraction`, 3-tier iOS fallback, dedupe tag, `pushsubscriptionchange`, `notificationclick`)
+ *     - `public/manifest.webmanifest`, PNG icons, `src/app/layout.tsx` Apple PWA meta tags, `next.config.ts` SW headers
+ *     - `/api/web-push` live GET/POST route tests (VAPID keypair validation, payload capping, 400 validation)
+ *     - `/api/expo-push` live POST route tests (native token validation, Android/iOS high-priority fields, DeviceNotRegistered)
+ *     - `/api/server-time` live GET route test
+ *     - `webPush.ts` native Expo token protection & legacy `webp:` extraction
+ *
+ * Run:  node scripts/verify-worker-fixes.mts
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import module from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
+
+// Resolve `@/*`, `next/server`, and extensionless relative `.ts` imports natively under Node 24
+module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "next/server") {
+      return nextResolve("next/server.js", context);
+    }
+    if (specifier.startsWith("@/")) {
+      const base = path.join(ROOT, "src", specifier.slice(2));
+      for (const cand of [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")]) {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return { url: pathToFileURL(cand).href, shortCircuit: true };
+        }
+      }
+    }
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      if (!fs.existsSync(base) || fs.statSync(base).isDirectory()) {
+        for (const cand of [`${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")]) {
+          if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            return { url: pathToFileURL(cand).href, shortCircuit: true };
+          }
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  cairoYmd,
+  cairoMinutesOfDay,
+  cairoAtYmdMinutes,
+  cairoEndOfDayMs,
+  cairoDayOfWeek,
+  cairoOffsetMsAt,
+} = await import("../src/lib/worker/cairoTime.ts");
+
+const {
+  CHECKIN_CYCLE_MS,
+  CHECKIN_TRIGGER_MS,
+  DEFAULT_AUTO_CLOCK_OUT_GRACE_MS,
+  computeAllowedShiftMs,
+  computeSessionElapsedMs,
+  evaluateShiftLifecycle,
+  resolveTodayOvertimeMinutes,
+} = await import("../src/lib/worker/shiftLifecycle.ts");
+
+const { buildRemoteTodaySession, workedMs, resolveSessionStartClock } = await import(
+  "../src/lib/worker/session.ts"
+);
+
+const {
+  evaluateClockIn,
+  requiredShiftEnd,
+  validatePermissionRequest,
+  chargeableMinutes,
+  minutesOfDay,
+} = await import("../src/lib/worker/hrPolicy2026.ts");
+
+const {
+  extractWebPushSubscriptions,
+  extractNativeExpoTokens,
+  isNativeExpoPushToken,
+} = await import("../src/lib/worker/webPush.ts");
+
+const webPushRoute = await import("../src/app/api/web-push/route.ts");
+const expoPushRoute = await import("../src/app/api/expo-push/route.ts");
+const serverTimeRoute = await import("../src/app/api/server-time/route.ts");
+const { NextRequest } = await import("next/server");
+
+let passed = 0;
+const failures: string[] = [];
+
+async function test(name: string, fn: () => void | Promise<void>) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  \u2713 ${name}`);
+  } catch (err) {
+    failures.push(name);
+    console.log(`  \u2717 ${name}\n      ${(err as Error).message.split("\n").join("\n      ")}`);
+  }
+}
+
+/* ─────────────────────────── [1] Cairo Timezone Math ─────────────────────────── */
+console.log("\n[1] Africa/Cairo Timezone Math");
+
+await test("22:30 UTC in winter (EET UTC+2) resolves to next day 00:30 Cairo", () => {
+  const d = new Date("2026-11-25T22:30:00.000Z");
+  assert.equal(cairoYmd(d), "2026-11-26");
+  assert.equal(cairoMinutesOfDay(d), 30);
+  assert.equal(cairoOffsetMsAt(d.getTime()), 2 * 3600_000);
+});
+
+await test("Egypt summer DST (Oct 21, 2026 = EEST UTC+3) resolves 08:00Z to 11:00 Cairo", () => {
+  const d = cairoAtYmdMinutes("2026-10-21", 11 * 60);
+  assert.equal(d.toISOString(), "2026-10-21T08:00:00.000Z");
+  assert.equal(cairoYmd(d), "2026-10-21");
+  assert.equal(cairoMinutesOfDay(d), 660);
+});
+
+await test("Egypt winter EET (Nov 25, 2026 = UTC+2) resolves 09:00Z to 11:00 Cairo", () => {
+  const d = cairoAtYmdMinutes("2026-11-25", 11 * 60);
+  assert.equal(d.toISOString(), "2026-11-25T09:00:00.000Z");
+  assert.equal(cairoMinutesOfDay(d), 660);
+});
+
+await test("cairoEndOfDayMs returns 23:59:59.999 Cairo", () => {
+  const endMs = cairoEndOfDayMs("2026-11-25");
+  assert.equal(cairoYmd(new Date(endMs)), "2026-11-25");
+  assert.equal(cairoMinutesOfDay(new Date(endMs)), 23 * 60 + 59);
+  assert.equal(cairoYmd(new Date(endMs + 1)), "2026-11-26");
+  assert.equal(cairoMinutesOfDay(new Date(endMs + 1)), 0);
+});
+
+await test("cairoDayOfWeek matches Egypt calendar (Friday=5, Saturday=6)", () => {
+  assert.equal(cairoDayOfWeek("2026-11-27"), 5); // Friday
+  assert.equal(cairoDayOfWeek("2026-11-28"), 6); // Saturday
+  assert.equal(cairoDayOfWeek("2026-11-29"), 0); // Sunday
+});
+
+/* ─────────────────────── [2] Shift Lifecycle & Auto Clock-Out ─────────────────────── */
+console.log("\n[2] Shift Lifecycle, 2-Hour Check-In & Auto Clock-Out");
+
+const DAY = "2026-11-25";
+const t = (h: number, m = 0) => cairoAtYmdMinutes(DAY, h * 60 + m).getTime();
+
+await test("Active shift at 11:00 (1h into 10:00 shift) is 'ok' with zero alerts", () => {
+  const ev = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(10, 0),
+    },
+    { nowMs: t(11, 0), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(ev.action, "ok");
+  assert.equal(ev.shouldSendCheckInPush, false);
+  assert.equal(ev.shouldSendWarningPush, false);
+  assert.equal(ev.shouldSendShiftCompletePush, false);
+  assert.equal(ev.shouldSendAutoClockOutPush, false);
+});
+
+await test("Exact 2-hour check-in fires at 1h 50m (11:50) with 600s left, deduplicates, and marks idle at 12:00", () => {
+  const at1150 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(10, 0),
+    },
+    { nowMs: t(11, 50), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(at1150.action, "checkin_due");
+  assert.equal(at1150.checkInSecondsRemaining, 600);
+  assert.equal(at1150.shouldSendCheckInPush, true);
+  assert.equal(at1150.shouldMarkIdle, false);
+
+  // Deduplicated once checkInNotifiedForAtMs is saved
+  const at1151 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(10, 0),
+      checkInNotifiedForAtMs: t(10, 0),
+    },
+    { nowMs: t(11, 51), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(at1151.action, "checkin_due");
+  assert.equal(at1151.shouldSendCheckInPush, false);
+  assert.equal(at1151.checkInSecondsRemaining, 540);
+
+  // At 12:00 (10m expired): marks idle once
+  const at1200 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(10, 0),
+      checkInNotifiedForAtMs: t(10, 0),
+    },
+    { nowMs: t(12, 0), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(at1200.action, "checkin_due");
+  assert.equal(at1200.checkInSecondsRemaining, 0);
+  assert.equal(at1200.shouldMarkIdle, true);
+});
+
+await test("15-min pre-shift-end warning (17:45 & 17:50) SUPPRESSES 2-hour check-in prompt", () => {
+  const at1750 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0), // exactly 1h 50m ago!
+    },
+    { nowMs: t(17, 50), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(at1750.action, "shift_warning_15m");
+  assert.equal(at1750.shouldSendWarningPush, true);
+  assert.equal(at1750.shouldSendCheckInPush, false);
+  assert.equal(at1750.shouldMarkIdle, false);
+});
+
+await test("Shift complete (18:00..18:01:59) uses wall-clock grace countdown and suppresses 2h check-in", () => {
+  const at1801 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+    },
+    { nowMs: t(18, 1), todayCairoYmd: DAY, standardHours: 8, autoClockOutGraceMs: DEFAULT_AUTO_CLOCK_OUT_GRACE_MS },
+  );
+  assert.equal(at1801.action, "shift_complete");
+  assert.equal(at1801.autoClockOutSecondsRemaining, 60);
+  assert.equal(at1801.shouldSendShiftCompletePush, true);
+  assert.equal(at1801.shouldSendCheckInPush, false);
+  assert.equal(at1801.shouldMarkIdle, false);
+});
+
+await test("REGRESSION (+6h after shift end, same day): auto clocks out capped at 8h and NEVER fires 2h check-in", () => {
+  // Clocked in 09:00? Try 10:00 shift -> ends 18:00, wake up at 23:55 (+5h 55m after shift end, same day)
+  const wakeSameDay = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+    },
+    { nowMs: t(23, 55), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(wakeSameDay.action, "auto_clock_out");
+  assert.equal(wakeSameDay.autoClockOutReason, "shift_limit_reached");
+  assert.equal(wakeSameDay.cappedLogoutMs, t(18, 0));
+  assert.equal(wakeSameDay.cappedTotalWorkTimeMs, 8 * 3600_000);
+  assert.equal(wakeSameDay.shouldSendAutoClockOutPush, true);
+  assert.equal(wakeSameDay.shouldSendCheckInPush, false);
+  assert.equal(wakeSameDay.shouldMarkIdle, false);
+  assert.equal(wakeSameDay.shouldSendWarningPush, false);
+  assert.equal(wakeSameDay.shouldSendShiftCompletePush, false);
+
+  // Already notified -> deduped
+  const deduped = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+      autoClockOutNotifiedAtMs: t(18, 2),
+    },
+    { nowMs: t(23, 55), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(deduped.shouldSendAutoClockOutPush, false);
+});
+
+await test("REGRESSION (+6h after shift end, across midnight 00:05 next day): past-day unclosed auto clocks out capped", () => {
+  const nextDay0005 = cairoAtYmdMinutes("2026-11-26", 5).getTime();
+  const ev = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+    },
+    { nowMs: nextDay0005, todayCairoYmd: "2026-11-26", standardHours: 8 },
+  );
+  assert.equal(ev.action, "auto_clock_out");
+  assert.equal(ev.autoClockOutReason, "past_day_unclosed");
+  assert.equal(ev.cappedLogoutMs, t(18, 0));
+  assert.equal(ev.cappedTotalWorkTimeMs, 8 * 3600_000);
+  assert.equal(ev.shouldSendCheckInPush, false);
+  assert.equal(ev.shouldMarkIdle, false);
+  assert.equal(ev.shouldSendAutoClockOutPush, true);
+});
+
+await test("Early-arrival protection (09:00 clock-in for 10:00 shift): does not auto clock out at 17:05, clocks out at 18:02 capped to 18:00 / 8h", () => {
+  const at1705 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(9, 0),
+      segmentStartMs: t(9, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+    },
+    { nowMs: t(17, 5), todayCairoYmd: DAY, standardHours: 8, policy2026Enabled: true, shiftStartTime: "10:00" },
+  );
+  assert.notEqual(at1705.action, "auto_clock_out");
+  assert.equal(at1705.shiftLimitAtMs, t(18, 0));
+
+  const at1802 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(9, 0),
+      segmentStartMs: t(9, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(16, 0),
+    },
+    { nowMs: t(18, 2), todayCairoYmd: DAY, standardHours: 8, policy2026Enabled: true, shiftStartTime: "10:00" },
+  );
+  assert.equal(at1802.action, "auto_clock_out");
+  assert.equal(at1802.cappedLogoutMs, t(18, 0));
+  assert.equal(at1802.cappedTotalWorkTimeMs, 8 * 3600_000);
+});
+
+await test("Dynamic standardHours (6h) and Overtime (+60m) adjust shift limit & re-arm warnings cleanly", () => {
+  assert.equal(computeAllowedShiftMs(6, 0), 6 * 3600_000);
+  assert.equal(computeAllowedShiftMs(8, 60), 9 * 3600_000);
+
+  // Worker had 15m warning at 8h (28_800_000), then added +60m OT -> new allowedMs = 32_400_000
+  const at1845 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(17, 30),
+      shiftWarningNotifiedForMs: 8 * 3600_000,
+    },
+    { nowMs: t(18, 45), todayCairoYmd: DAY, standardHours: 8, overtimeMinutes: 60 },
+  );
+  assert.equal(at1845.action, "shift_warning_15m");
+  assert.equal(at1845.shouldSendWarningPush, true);
+  assert.equal(at1845.shiftLimitAtMs, t(19, 0));
+});
+
+await test("computeSessionElapsedMs caps runaway active segments properly", () => {
+  const cap = 8 * 3600_000;
+  assert.equal(computeSessionElapsedMs(0, t(10, 0), true, t(22, 0), cap), cap);
+  assert.equal(computeSessionElapsedMs(3 * 3600_000, t(14, 0), true, t(16, 0), cap), 5 * 3600_000);
+  assert.equal(computeSessionElapsedMs(3 * 3600_000, t(14, 0), false, t(22, 0), cap), 3 * 3600_000);
+});
+
+await test("resolveTodayOvertimeMinutes honors HR-approved OT on reload even if session.overtimeMinutes is 0 and excludes rejected OT", () => {
+  // Reload at 18:10 after HR approved 60m OT, while session doc still had overtimeMinutes=0
+  const otApproved = resolveTodayOvertimeMinutes(
+    DAY,
+    [
+      { type: "overtime", exceptionDate: DAY, status: "approved", lateMinutes: 60 },
+      { type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 120 },
+      { type: "overtime", exceptionDate: "2026-11-24", status: "approved", lateMinutes: 90 },
+    ],
+    0,
+  );
+  assert.equal(otApproved, 60);
+
+  const evAt1810 = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(17, 0),
+      overtimeMinutes: 0, // stale on session doc
+    },
+    { nowMs: t(18, 10), todayCairoYmd: DAY, standardHours: 8, overtimeMinutes: otApproved },
+  );
+  assert.equal(evAt1810.action, "ok");
+  assert.equal(evAt1810.shiftLimitAtMs, t(19, 0));
+
+  // If all today OT requests were rejected, resolved OT is 0 even if session had stale 60
+  const otAllRejected = resolveTodayOvertimeMinutes(
+    DAY,
+    [{ type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 60 }],
+    60,
+  );
+  assert.equal(otAllRejected, 0);
+});
+
+/* ─────────────────── [3] Session Consolidation & Local-Echo Protection ─────────────────── */
+console.log("\n[3] Session Multi-Device Reconstruction & Local-Echo Safety");
+
+await test("resolveSessionStartClock trusts server-aligned requestedStartTime under +10m and +45m device clock skew with 0 inflated elapsed ms", () => {
+  const serverNow = t(10, 0);
+  // Device clock is +10m ahead of server
+  const skewedPlus10 = resolveSessionStartClock({
+    requestedStartTime: new Date(serverNow),
+    nowMs: serverNow,
+    fallbackNowMs: serverNow + 10 * 60_000,
+  });
+  assert.equal(skewedPlus10.clickNow.getTime(), serverNow);
+  assert.equal(skewedPlus10.initialElapsedMs, 0);
+
+  // Device clock is +45m ahead of server, and IP verification took 3s of server time
+  const skewedPlus45 = resolveSessionStartClock({
+    requestedStartTime: new Date(serverNow),
+    nowMs: serverNow + 3_000,
+    fallbackNowMs: serverNow + 45 * 60_000,
+  });
+  assert.equal(skewedPlus45.clickNow.getTime(), serverNow);
+  assert.equal(skewedPlus45.initialElapsedMs, 3_000);
+});
+
+await test("buildRemoteTodaySession preserves lastActiveCheckAtMs when serverTimestamp() local echo is null", () => {
+  const remote = buildRemoteTodaySession(
+    "worker-1",
+    [
+      {
+        id: `worker-1_${DAY}`,
+        data: {
+          workerId: "worker-1",
+          date: DAY,
+          isActive: true,
+          startTime: new Date(t(10, 0)),
+          segmentStartAt: new Date(t(10, 0)),
+          bankedWorkTime: 0,
+          lastActiveCheckAt: null, // local echo of serverTimestamp()!
+          lastActiveCheckAtMs: t(12, 0),
+          overtimeMinutes: 60,
+        },
+      },
+    ],
+    DAY,
+  );
+  assert.ok(remote);
+  assert.equal(remote.lastCheckInMs, t(12, 0));
+  assert.equal(remote.state.overtimeMinutes, 60);
+});
+
+await test("buildRemoteTodaySession consolidates secondary closed legacy doc from same Cairo day", () => {
+  const remote = buildRemoteTodaySession(
+    "worker-1",
+    [
+      {
+        id: "legacy_morning_doc",
+        data: {
+          workerId: "worker-1",
+          date: DAY,
+          isActive: false,
+          startTime: new Date(t(10, 0)),
+          logoutTime: new Date(t(12, 0)),
+          totalWorkTime: 2 * 3600_000,
+        },
+      },
+      {
+        id: `worker-1_${DAY}`,
+        data: {
+          workerId: "worker-1",
+          date: DAY,
+          isActive: true,
+          startTime: new Date(t(13, 0)),
+          segmentStartAt: new Date(t(13, 0)),
+          bankedWorkTime: 0,
+          lastActiveCheckAtMs: t(13, 0),
+        },
+      },
+    ],
+    DAY,
+  );
+  assert.ok(remote);
+  assert.equal(remote.state.startTime.getTime(), t(10, 0));
+  assert.equal(remote.state.priorMs, 2 * 3600_000);
+  assert.equal(workedMs(remote.state, t(15, 0)), 4 * 3600_000);
+});
+
+/* ─────────────────────────── [4] HR-POL-2026 Cairo Policy ─────────────────────────── */
+console.log("\n[4] HR-POL-2026 Policy Consistency in Cairo Time");
+
+await test("11:00:59 Cairo is on-time, 11:01:00 Cairo is late (30m floor), requiredShiftEnd is exact Cairo time", () => {
+  const onTime = new Date(cairoAtYmdMinutes("2026-10-21", 11 * 60).getTime() + 59_000);
+  assert.equal(evaluateClockIn(onTime).status, "on-time");
+
+  const late1m = cairoAtYmdMinutes("2026-10-21", 11 * 60 + 1);
+  const r = evaluateClockIn(late1m);
+  assert.equal(r.status, "late-covered");
+  assert.equal(r.lateMinutes, 1);
+  assert.equal(r.chargedMinutes, 30);
+  assert.equal(chargeableMinutes(1), 30);
+
+  const reqEnd = requiredShiftEnd(cairoAtYmdMinutes("2026-10-21", 9 * 60));
+  assert.equal(minutesOfDay(reqEnd), 18 * 60);
+});
+
+await test("validatePermissionRequest returns reasonAr: null on ok: true (matches mft-admin)", () => {
+  const ok = validatePermissionRequest(30, { count: 0, minutes: 0 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.reasonAr, null);
+});
+
+/* ─────────────── [5] Push Notifications (SW, Manifest, Layout, APIs, Expo) ─────────────── */
+console.log("\n[5] Push Notifications (Android & iOS Closed-App Delivery)");
+
+await test("public/sw.js handles push, defaults requireInteraction=true, preserves dedupe tag, 3-tier iOS fallback, pushsubscriptionchange & notificationclick", async () => {
+  const swCode = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  const listeners = new Map<string, (ev: any) => void>();
+  const shownNotifications: Array<{ title: string; options: any }> = [];
+  let failShowCount = 0;
+  let badgeCountSet = 0;
+  let badgeCleared = false;
+  let openedUrl: string | null = null;
+  let navigatedUrl: string | null = null;
+  let focusedClient = false;
+  const postedMessages: any[] = [];
+
+  const mockDashboardClient = {
+    url: "https://worker.mft.com/dashboard",
+    focus: async () => {
+      focusedClient = true;
+    },
+    navigate: async (u: string) => {
+      navigatedUrl = u;
+    },
+    postMessage: (m: any) => {
+      postedMessages.push(m);
+    },
+  };
+  let activeClients: any[] = [mockDashboardClient];
+
+  const sandbox: any = {
+    console,
+    Date,
+    URL,
+    Uint8Array,
+    atob: (s: string) => Buffer.from(s, "base64").toString("binary"),
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({ publicKey: "BC4qV_AA_NGWwJUuOf3I5pKrblvWSHOhhSdY-F0ENgdfzZ3tqFEGPG6HcIj0tv-i8yGkeJA5puekWty8rLH5KQM" }),
+    }),
+    self: {
+      location: { origin: "https://worker.mft.com" },
+      skipWaiting: async () => {},
+      navigator: {
+        setAppBadge: async (n: number) => {
+          badgeCountSet = n;
+        },
+        clearAppBadge: async () => {
+          badgeCleared = true;
+        },
+      },
+      registration: {
+        showNotification: async (title: string, options: any) => {
+          if (failShowCount > 0) {
+            failShowCount--;
+            throw new Error("Simulated strict iOS WebKit option error");
+          }
+          shownNotifications.push({ title, options });
+        },
+        pushManager: {
+          subscribe: async () => ({
+            toJSON: () => ({
+              endpoint: "https://fcm.googleapis.com/rotated-endpoint",
+              keys: { p256dh: "p256", auth: "auth" },
+            }),
+          }),
+        },
+      },
+      clients: {
+        claim: async () => {},
+        matchAll: async () => activeClients,
+        openWindow: async (u: string) => {
+          openedUrl = u;
+        },
+      },
+      addEventListener: (type: string, fn: (ev: any) => void) => {
+        listeners.set(type, fn);
+      },
+    },
+  };
+
+  vm.runInNewContext(swCode, sandbox, { filename: "public/sw.js" });
+
+  assert.ok(listeners.has("push"), "SW must register push listener");
+  assert.ok(listeners.has("pushsubscriptionchange"), "SW must register pushsubscriptionchange listener");
+  assert.ok(listeners.has("notificationclick"), "SW must register notificationclick listener");
+
+  // 1) Normal push (urgent omitted) -> requireInteraction MUST default to true + dedupe tag preserved
+  const waitPromises1: Promise<any>[] = [];
+  listeners.get("push")!({
+    data: {
+      json: () => ({
+        title: "Auto Clocked Out",
+        body: "Shift ended",
+        tag: "mft-auto-clockout-s1",
+        dedupe: true,
+        tab: "time",
+        url: "/dashboard?tab=time",
+      }),
+    },
+    waitUntil: (p: Promise<any>) => waitPromises1.push(p),
+  });
+  await Promise.all(waitPromises1);
+  assert.equal(shownNotifications.length, 1);
+  assert.equal(shownNotifications[0]!.options.requireInteraction, true);
+  assert.equal(shownNotifications[0]!.options.renotify, true);
+  assert.equal(shownNotifications[0]!.options.silent, false);
+  assert.equal(shownNotifications[0]!.options.tag, "mft-auto-clockout-s1");
+  assert.equal(shownNotifications[0]!.options.icon, "/icons/icon-192.png");
+  assert.equal(badgeCountSet, 1);
+
+  // 2) 3-tier iOS fallback when Tier 1 & Tier 2 throw -> waitUntil still resolves cleanly
+  failShowCount = 2;
+  const waitPromises2: Promise<any>[] = [];
+  listeners.get("push")!({
+    data: { json: () => ({ title: "iOS Strict Test", body: "Must not reject" }) },
+    waitUntil: (p: Promise<any>) => waitPromises2.push(p),
+  });
+  await Promise.all(waitPromises2);
+  assert.equal(shownNotifications.length, 2);
+  assert.equal(shownNotifications[1]!.title, "iOS Strict Test");
+
+  // 3) pushsubscriptionchange re-subscribes and notifies window clients
+  const waitPromises3: Promise<any>[] = [];
+  listeners.get("pushsubscriptionchange")!({
+    oldSubscription: null,
+    waitUntil: (p: Promise<any>) => waitPromises3.push(p),
+  });
+  await Promise.all(waitPromises3);
+  assert.ok(
+    postedMessages.some(
+      (m) => m.type === "MFT_PUSH_SUBSCRIPTION_CHANGED" && m.subscription?.endpoint === "https://fcm.googleapis.com/rotated-endpoint",
+    ),
+  );
+
+  // 4) notificationclick with open dashboard client focuses & posts message
+  const waitPromises4: Promise<any>[] = [];
+  listeners.get("notificationclick")!({
+    notification: {
+      close: () => {},
+      data: { url: "/dashboard?tab=time", tab: "time", taskId: null },
+    },
+    waitUntil: (p: Promise<any>) => waitPromises4.push(p),
+  });
+  await Promise.all(waitPromises4);
+  assert.equal(focusedClient, true);
+  assert.equal(badgeCleared, true);
+  assert.ok(postedMessages.some((m) => m.type === "MFT_NOTIFICATION_CLICK" && m.tab === "time"));
+
+  // 5) notificationclick when app is COMPLETELY CLOSED opens absolute URL
+  activeClients = [];
+  const waitPromises5: Promise<any>[] = [];
+  listeners.get("notificationclick")!({
+    notification: {
+      close: () => {},
+      data: { url: "/dashboard?tab=time", tab: "time" },
+    },
+    waitUntil: (p: Promise<any>) => waitPromises5.push(p),
+  });
+  await Promise.all(waitPromises5);
+  assert.equal(openedUrl, "https://worker.mft.com/dashboard?tab=time");
+  assert.equal(navigatedUrl, null);
+});
+
+await test("manifest.webmanifest, PNG icons, layout.tsx Apple PWA meta tags & next.config.ts headers are valid", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "public", "manifest.webmanifest"), "utf8"));
+  assert.equal(manifest.id, "/");
+  assert.equal(manifest.display, "standalone");
+  assert.ok(manifest.icons.every((i: any) => i.purpose !== "any maskable"), "Icons must split 'any' and 'maskable'");
+  assert.ok(manifest.icons.some((i: any) => i.src === "/icons/icon-192.png" && i.purpose === "any"));
+  assert.ok(manifest.icons.some((i: any) => i.src === "/icons/icon-512.png" && i.purpose === "maskable"));
+
+  // Verify PNG magic bytes (89 50 4E 47) on all 3 icons
+  for (const iconName of ["icon-192.png", "icon-512.png", "apple-touch-icon.png"]) {
+    const buf = fs.readFileSync(path.join(ROOT, "public", "icons", iconName));
+    assert.deepEqual(Array.from(buf.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47], `${iconName} must be a valid PNG`);
+  }
+
+  const layoutSrc = fs.readFileSync(path.join(ROOT, "src", "app", "layout.tsx"), "utf8");
+  assert.ok(
+    layoutSrc.includes('name="apple-mobile-web-app-capable" content="yes"'),
+    "layout.tsx must explicitly include apple-mobile-web-app-capable meta tag for Next.js 16 + iOS PWA",
+  );
+
+  const nextCfgSrc = fs.readFileSync(path.join(ROOT, "next.config.ts"), "utf8");
+  assert.ok(nextCfgSrc.includes("/sw.js") && nextCfgSrc.includes("no-cache"), "next.config.ts must prevent SW caching");
+});
+
+await test("webPush.ts preserves native Expo tokens and reads legacy webp: without cross-contamination", () => {
+  assert.equal(isNativeExpoPushToken("ExponentPushToken[abc123]"), true);
+  assert.equal(isNativeExpoPushToken("ExpoPushToken[xyz789]"), true);
+  assert.equal(isNativeExpoPushToken("webp:[{}]"), false);
+
+  const docData = {
+    expoPushToken: "ExponentPushToken[native-android-1]",
+    webPushSubscriptions: [
+      { endpoint: "https://web.push.apple.com/sub1", keys: { p256dh: "k1", auth: "a1" } },
+    ],
+  };
+  assert.deepEqual(extractNativeExpoTokens(docData), ["ExponentPushToken[native-android-1]"]);
+  assert.equal(extractWebPushSubscriptions(docData).length, 1);
+
+  const legacyData = {
+    expoPushToken: `webp:${JSON.stringify([{ endpoint: "https://fcm.googleapis.com/old", keys: { p256dh: "k2", auth: "a2" } }])}`,
+  };
+  assert.deepEqual(extractNativeExpoTokens(legacyData), []);
+  assert.equal(extractWebPushSubscriptions(legacyData).length, 1);
+});
+
+await test("/api/web-push GET validates VAPID keypair & POST validates input cleanly", async () => {
+  const getRes = await webPushRoute.GET();
+  assert.equal(getRes.status, 200);
+  const getJson = (await getRes.json()) as { publicKey: string; vapidValid: boolean };
+  assert.equal(getJson.vapidValid, true);
+  assert.ok(getJson.publicKey.length > 40);
+
+  const badReq = new NextRequest("http://localhost:3002/api/web-push", {
+    method: "POST",
+    body: JSON.stringify({ subscriptions: [], payload: {} }),
+    headers: { "Content-Type": "application/json" },
+  });
+  const badRes = await webPushRoute.POST(badReq);
+  assert.equal(badRes.status, 400);
+
+  const emptyReq = new NextRequest("http://localhost:3002/api/web-push", {
+    method: "POST",
+    body: JSON.stringify({ subscriptions: [], payload: { title: "Test", body: "Hello" } }),
+    headers: { "Content-Type": "application/json" },
+  });
+  const emptyRes = await webPushRoute.POST(emptyReq);
+  assert.equal(emptyRes.status, 200);
+  const emptyJson = (await emptyRes.json()) as { sent: number; failed: number; goneEndpoints: string[] };
+  assert.equal(emptyJson.sent, 0);
+  assert.deepEqual(emptyJson.goneEndpoints, []);
+});
+
+await test("/api/expo-push POST normalizes Android/iOS closed-app fields, filters invalid tokens & returns DeviceNotRegistered", async () => {
+  const origFetch = globalThis.fetch;
+  let capturedBody: any = null;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    capturedBody = JSON.parse(String(init?.body || "[]"));
+    return new Response(
+      JSON.stringify({
+        data: [
+          { status: "ok", id: "ticket-1" },
+          { status: "error", message: "Not registered", details: { error: "DeviceNotRegistered" } },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const req = new NextRequest("http://localhost:3002/api/expo-push", {
+      method: "POST",
+      body: JSON.stringify({
+        messages: [
+          { to: "webp:[{}]", title: "Skip me", body: "Not native" },
+          { to: "ExponentPushToken[good-ios]", title: "Shift Alert", body: "Clock out", urgent: true, data: { tab: "time" } },
+          { to: "ExpoPushToken[stale-android]", title: "Shift Alert", body: "Clock out", urgent: false },
+        ],
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const res = await expoPushRoute.POST(req);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean; sent: number; failed: number; invalidTokens: string[] };
+    assert.equal(json.ok, true);
+    assert.equal(json.sent, 1);
+    assert.equal(json.failed, 1);
+    assert.deepEqual(json.invalidTokens, ["ExpoPushToken[stale-android]"]);
+    assert.equal(capturedBody.length, 2);
+    assert.equal(capturedBody[0].priority, "high");
+    assert.equal(capturedBody[0].ttl, 86400);
+    assert.equal(capturedBody[0].mutableContent, true);
+    assert.equal(capturedBody[0]._displayInForeground, true);
+    assert.equal(capturedBody[0].interruptionLevel, "time-sensitive");
+    assert.equal(capturedBody[0].channelId, "urgent");
+    assert.equal(capturedBody[1].interruptionLevel, "active");
+    assert.equal(capturedBody[1].channelId, "default");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await test("/api/server-time GET returns authoritative nowMs, cairoYmd & no-store headers", async () => {
+  const res = await serverTimeRoute.GET();
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("cache-control") || "", /no-store/);
+  const json = (await res.json()) as { nowMs: number; cairoYmd: string };
+  assert.ok(Math.abs(json.nowMs - Date.now()) < 5000);
+  assert.match(json.cairoYmd, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+/* ─────────────────────────── Summary ─────────────────────────── */
+console.log(`\nWorker verification: ${passed} passed, ${failures.length} failed`);
+if (failures.length > 0) {
+  console.error("Failed:\n - " + failures.join("\n - "));
+  process.exit(1);
+}

@@ -1,4 +1,5 @@
 import type { Timestamp } from "firebase/firestore";
+import { cairoYmd, formatCairoTime, getCairoParts } from "./cairoTime";
 
 export function formatWorkType(workType: string | undefined): string {
   if (!workType) return "N/A";
@@ -17,17 +18,16 @@ export function formatRole(role: string | undefined): string {
 }
 
 /**
- * Local calendar date as YYYY-MM-DD. Use this instead of
- * `toISOString().split("T")[0]`, which returns the *UTC* date and files
- * records under the wrong day for timezones ahead of UTC.
- * Matches the admin dashboard, which keys sessions by local date.
+ * Authoritative Africa/Cairo calendar date as YYYY-MM-DD.
+ * Never uses `toISOString().split("T")[0]` or device-local timezone so
+ * worker sessions and admin HR reports always align on the exact Egypt workday.
  */
 export function localYmd(d: Date = new Date()): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return cairoYmd(d);
 }
 
 export function greetingFor(d: Date = new Date()): string {
-  const h = d.getHours();
+  const h = getCairoParts(d).hour;
   return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
 }
 
@@ -40,9 +40,10 @@ export function toDate(value: Timestamp | Date | string | null | undefined): Dat
 }
 
 export function formatSessionDuration(ms: number): string {
-  const hours = Math.floor(ms / (1000 * 60 * 60));
-  const minutes = Math.floor((ms % (1000 * 60 * 60)) / (1000 * 60));
-  const seconds = Math.floor((ms % (1000 * 60)) / 1000);
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  const hours = Math.floor(safeMs / (1000 * 60 * 60));
+  const minutes = Math.floor((safeMs % (1000 * 60 * 60)) / (1000 * 60));
+  const seconds = Math.floor((safeMs % (1000 * 60)) / 1000);
   return `${hours}h ${minutes}m ${seconds}s`;
 }
 
@@ -53,9 +54,9 @@ export function alertRelativeTime(ts: Timestamp | Date | null | undefined): stri
   const diff = Math.abs(now.getTime() - date.getTime());
   const diffDays = Math.floor(diff / (1000 * 60 * 60 * 24));
   if (diffDays === 0) {
-    return `Today at ${date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    return `Today at ${formatCairoTime(date)}`;
   }
-  if (diffDays === 1) return `Yesterday at ${date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  if (diffDays === 1) return `Yesterday at ${formatCairoTime(date)}`;
   if (diffDays < 7) return `${diffDays} days ago`;
   return date.toLocaleDateString();
 }

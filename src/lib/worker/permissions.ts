@@ -18,6 +18,7 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import type { ClockInEvaluation, EarlyLeaveEvaluation, PermissionLedgerEntry } from "./hrPolicy2026";
+import { cairoYmd } from "./cairoTime";
 
 export type WorkerLedgerDoc = PermissionLedgerEntry & {
   id: string;
@@ -179,8 +180,7 @@ export async function chargeLatePermission(
 }
 
 function localYmdNow(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return cairoYmd();
 }
 
 /** Records an early-leave permission (covered) or an acknowledged unpermitted early leave (uncovered). */

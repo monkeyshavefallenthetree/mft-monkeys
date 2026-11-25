@@ -9,6 +9,7 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import { POLICY_2026_SETTINGS_DEFAULTS, type Policy2026SettingsFields } from "./hrPolicy2026";
+import { cairoAtYmdMinutes, cairoEndOfDayMs, cairoMinutesOfDay, cairoYmd, getCairoParts } from "./cairoTime";
 
 export interface WorkLocationItem {
   id: string;
@@ -50,6 +51,8 @@ export interface HrSettings extends Policy2026SettingsFields {
   officePinSalt?: string;
   /** Master setup code to authorize a desktop browser as a Trusted Office PC. */
   officeDeviceAuthSecret?: string;
+  /** Minutes of grace after reaching shift limit before auto clock-out executes (default 2). */
+  autoClockOutGraceMinutes?: number;
 }
 
 // Kept in sync with mft-admin DEFAULT_HR_SETTINGS (used only until `settings/hr` loads).
@@ -120,10 +123,7 @@ function normalizeDigits(str: string): string {
 }
 
 export function getLocalYmdForPin(d = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return cairoYmd(d);
 }
 
 /**
@@ -626,7 +626,7 @@ export function evaluateWorkerLateness(
   const shiftStartMin = shiftH * 60 + shiftM;
   const graceEndMin = shiftStartMin + (settings.gracePeriodMinutes || 0);
 
-  const clockInMin = clockInDate.getHours() * 60 + clockInDate.getMinutes();
+  const clockInMin = cairoMinutesOfDay(clockInDate);
 
   const isLate = clockInMin > graceEndMin;
   const lateMinutes = isLate ? clockInMin - graceEndMin : 0;
@@ -661,25 +661,36 @@ export function getPayrollCycleRange(
   label: string;
 } {
   const cutoff = Math.max(1, Math.min(28, monthStartDay));
-  const year = targetDate.getFullYear();
-  const month = targetDate.getMonth(); // 0-indexed
-  const day = targetDate.getDate();
+  const cairoParts = getCairoParts(targetDate);
+  const year = cairoParts.year;
+  const month = cairoParts.month - 1; // 0-indexed
+  const day = cairoParts.day;
 
   let startYear = year;
   let startMonth = month;
   let endYear = year;
   let endMonth = month;
 
+  const ymdParts = (y: number, m0: number, d: number) =>
+    `${y}-${String(m0 + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+
   if (cutoff === 1) {
-    // Normal calendar month: 1st of month to last day of month
-    const start = new Date(year, month, 1, 0, 0, 0, 0);
-    const end = new Date(year, month + 1, 0, 23, 59, 59, 999);
+    // Normal calendar month: 1st of month to last day of month (Africa/Cairo)
+    const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    const startYmd = ymdParts(year, month, 1);
+    const endYmd = ymdParts(year, month, lastDayOfMonth);
+    const start = cairoAtYmdMinutes(startYmd, 0);
+    const end = new Date(cairoEndOfDayMs(endYmd));
     return {
       start,
       end,
-      startYmd: formatYmd(start),
-      endYmd: formatYmd(end),
-      label: start.toLocaleDateString("en-US", { month: "long", year: "numeric" }),
+      startYmd,
+      endYmd,
+      label: new Date(Date.UTC(year, month, 15)).toLocaleDateString("en-US", {
+        month: "long",
+        year: "numeric",
+        timeZone: "UTC",
+      }),
     };
   }
 
@@ -698,26 +709,30 @@ export function getPayrollCycleRange(
     endMonth = month;
   }
 
-  const start = new Date(startYear, startMonth, cutoff, 0, 0, 0, 0);
-  const end = new Date(endYear, endMonth, cutoff - 1, 23, 59, 59, 999);
+  const startYmd = ymdParts(startYear, startMonth, cutoff);
+  const endYmd = ymdParts(endYear, endMonth, cutoff - 1);
+  const start = cairoAtYmdMinutes(startYmd, 0);
+  const end = new Date(cairoEndOfDayMs(endYmd));
 
-  const startFormatted = start.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  const endFormatted = end.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  const startFormatted = new Date(Date.UTC(startYear, startMonth, cutoff, 12)).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+  const endFormatted = new Date(Date.UTC(endYear, endMonth, cutoff - 1, 12)).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
 
   return {
     start,
     end,
-    startYmd: formatYmd(start),
-    endYmd: formatYmd(end),
+    startYmd,
+    endYmd,
     label: `${startFormatted} – ${endFormatted}`,
   };
-}
-
-function formatYmd(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
 }
 
 const HR_MIRROR_TASK_ID = "__hr_system_config__";

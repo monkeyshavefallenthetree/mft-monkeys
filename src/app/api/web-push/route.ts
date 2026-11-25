@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import webpush from "web-push";
 
@@ -14,11 +15,89 @@ const VAPID_PRIVATE_KEY =
 
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@mft.com";
 
+/** Maximum UTF-8 byte length safely below Apple APNs / FCM 4KB Web Push limit. */
+const MAX_PAYLOAD_BYTES = 3600;
+
+function base64UrlToBuffer(str: string): Buffer {
+  const padding = "=".repeat((4 - (str.length % 4)) % 4);
+  const b64 = (str + padding).replace(/-/g, "+").replace(/_/g, "/");
+  return Buffer.from(b64, "base64");
+}
+
+function bufferToBase64Url(buf: Buffer): string {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function validateVapidKeypair(subject: string, pub: string, priv: string): { valid: boolean; reason?: string } {
+  if (!/^mailto:|^https:\/\//i.test(subject)) {
+    return { valid: false, reason: "VAPID_SUBJECT must start with mailto: or https://" };
+  }
+  try {
+    const ecdh = crypto.createECDH("prime256v1");
+    ecdh.setPrivateKey(base64UrlToBuffer(priv));
+    const derivedPub = bufferToBase64Url(ecdh.getPublicKey());
+    if (derivedPub !== pub) {
+      return { valid: false, reason: "VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY" };
+    }
+    return { valid: true };
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : "Invalid VAPID key format",
+    };
+  }
+}
+
 let configured = false;
 function ensureVapid() {
   if (configured) return;
+  const check = validateVapidKeypair(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+  if (!check.valid) {
+    console.error("[web-push] VAPID configuration error:", check.reason);
+  }
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
   configured = true;
+}
+
+function truncateUtf8(str: string, maxChars: number): string {
+  const clean = String(str || "").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function sanitizeTopic(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
+  return cleaned || undefined;
+}
+
+function serializeCappedPayload(payload: WebPushPayload): string {
+  const baseTag = String(payload.tag || payload.taskId || "mft").slice(0, 64);
+  const tag = payload.dedupe && payload.tag ? baseTag : `${baseTag}-${Date.now()}`;
+  const urgent = Boolean(payload.urgent);
+  const requireInteraction = payload.requireInteraction !== false;
+
+  const obj = {
+    title: truncateUtf8(payload.title, 120),
+    body: truncateUtf8(payload.body || "", 400),
+    url: payload.url || "/dashboard",
+    tab: payload.tab,
+    taskId: payload.taskId,
+    tag,
+    dedupe: Boolean(payload.dedupe),
+    urgent,
+    requireInteraction,
+    badgeCount: typeof payload.badgeCount === "number" && payload.badgeCount > 0 ? payload.badgeCount : 1,
+    data: payload.data || {},
+  };
+
+  let serialized = JSON.stringify(obj);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_PAYLOAD_BYTES) {
+    obj.body = truncateUtf8(obj.body, 160);
+    obj.data = {};
+    serialized = JSON.stringify(obj);
+  }
+  return serialized;
 }
 
 type StoredPushSubscription = {
@@ -40,14 +119,27 @@ type WebPushPayload = {
   tab?: string;
   taskId?: string;
   tag?: string;
+  dedupe?: boolean;
   urgent?: boolean;
   requireInteraction?: boolean;
   badgeCount?: number;
+  topic?: string;
   data?: Record<string, string>;
 };
 
 export async function GET() {
-  return NextResponse.json({ publicKey: VAPID_PUBLIC_KEY });
+  const check = validateVapidKeypair(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+  return NextResponse.json(
+    {
+      publicKey: VAPID_PUBLIC_KEY,
+      vapidValid: check.valid,
+    },
+    {
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    },
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -66,7 +158,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Missing notification payload.title" }, { status: 400 });
     }
     if (subs.length === 0) {
-      return NextResponse.json({ sent: 0, failed: 0, goneEndpoints: [] });
+      return NextResponse.json({ sent: 0, failed: 0, goneEndpoints: [], errors: [] });
     }
 
     const delayMs = typeof body.delayMs === "number" ? Math.min(Math.max(0, body.delayMs), 8000) : 0;
@@ -78,23 +170,13 @@ export async function POST(req: NextRequest) {
       (s) => s && typeof s.endpoint === "string" && s.keys?.p256dh && s.keys?.auth,
     );
 
-    const baseTag = payload.tag || payload.taskId || "mft";
-    const serialized = JSON.stringify({
-      title: payload.title,
-      body: payload.body || "",
-      url: payload.url || "/dashboard",
-      tab: payload.tab,
-      taskId: payload.taskId,
-      tag: `${baseTag}-${Date.now()}`,
-      urgent: Boolean(payload.urgent || payload.requireInteraction),
-      requireInteraction: Boolean(payload.requireInteraction || payload.urgent),
-      badgeCount: payload.badgeCount ?? 1,
-      data: payload.data || {},
-    });
+    const serialized = serializeCappedPayload(payload);
+    const topic = sanitizeTopic(payload.topic);
 
     let sent = 0;
     let failed = 0;
     const goneEndpoints: string[] = [];
+    const errors: Array<{ endpoint: string; statusCode: number; code: string }> = [];
 
     await Promise.all(
       validSubs.map(async (sub) => {
@@ -111,6 +193,7 @@ export async function POST(req: NextRequest) {
             {
               TTL: 86400,
               urgency: "high",
+              ...(topic ? { topic } : {}),
             },
           );
           sent += 1;
@@ -122,14 +205,19 @@ export async function POST(req: NextRequest) {
               : 0;
           if (statusCode === 404 || statusCode === 410) {
             goneEndpoints.push(sub.endpoint);
+            errors.push({ endpoint: sub.endpoint, statusCode, code: "subscription_gone" });
+          } else if (statusCode === 401 || statusCode === 403) {
+            console.warn("[web-push] VAPID auth mismatch (401/403):", sub.endpoint);
+            errors.push({ endpoint: sub.endpoint, statusCode, code: "vapid_auth_error" });
           } else {
             console.warn("[web-push] send error:", statusCode, err);
+            errors.push({ endpoint: sub.endpoint, statusCode, code: "delivery_failed" });
           }
         }
       }),
     );
 
-    return NextResponse.json({ sent, failed, goneEndpoints });
+    return NextResponse.json({ sent, failed, goneEndpoints, errors });
   } catch (e) {
     console.error("[web-push] route error:", e);
     return NextResponse.json({ error: "Web push server error" }, { status: 500 });

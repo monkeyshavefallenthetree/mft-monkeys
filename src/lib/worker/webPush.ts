@@ -17,6 +17,7 @@ export const DEFAULT_VAPID_PUBLIC_KEY =
   "BC4qV_AA_NGWwJUuOf3I5pKrblvWSHOhhSdY-F0ENgdfzZ3tqFEGPG6HcIj0tv-i8yGkeJA5puekWty8rLH5KQM";
 
 const LOCAL_SUB_KEY = "mft.webPush.sub";
+const NATIVE_EXPO_TOKEN_RE = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
 
 export type StoredPushSubscription = {
   endpoint: string;
@@ -30,6 +31,24 @@ export type StoredPushSubscription = {
   createdAt?: string;
 };
 
+export function isNativeExpoPushToken(val: unknown): val is string {
+  return typeof val === "string" && NATIVE_EXPO_TOKEN_RE.test(val.trim());
+}
+
+export function extractNativeExpoTokens(data: Record<string, unknown> | undefined): string[] {
+  if (!data) return [];
+  const set = new Set<string>();
+  if (isNativeExpoPushToken(data.expoPushToken)) {
+    set.add(data.expoPushToken.trim());
+  }
+  if (Array.isArray(data.expoPushTokens)) {
+    for (const t of data.expoPushTokens) {
+      if (isNativeExpoPushToken(t)) set.add(t.trim());
+    }
+  }
+  return Array.from(set);
+}
+
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -41,7 +60,17 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-export function extractWebPushSubscriptions(data: Record<string, unknown> | undefined): StoredPushSubscription[] {
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function extractWebPushSubscriptions(
+  data: Record<string, unknown> | undefined,
+): StoredPushSubscription[] {
   if (!data) return [];
   const map = new Map<string, StoredPushSubscription>();
 
@@ -53,6 +82,7 @@ export function extractWebPushSubscriptions(data: Record<string, unknown> | unde
     }
   }
 
+  // Legacy backwards-compatible read only (never matches native Expo tokens)
   if (typeof data.expoPushToken === "string" && data.expoPushToken.startsWith("webp:")) {
     try {
       const parsed = JSON.parse(data.expoPushToken.slice(5));
@@ -90,7 +120,10 @@ export function isIosDevice(): boolean {
 
 export function isMobileDevice(): boolean {
   if (typeof window === "undefined") return false;
-  return isIosDevice() || /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(window.navigator.userAgent || "");
+  return (
+    isIosDevice() ||
+    /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(window.navigator.userAgent || "")
+  );
 }
 
 export function isWebPushSupported(): boolean {
@@ -110,7 +143,10 @@ export function getNotificationPermission(): NotificationPermission | "unsupport
 export async function registerWorkerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) return null;
   try {
-    const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    const reg = await navigator.serviceWorker.register("/sw.js", {
+      scope: "/",
+      updateViaCache: "none",
+    });
     void reg.update().catch(() => {});
     await navigator.serviceWorker.ready;
     return reg;
@@ -148,9 +184,9 @@ async function saveSubscriptionToWorkerDoc(
   try {
     const ref = doc(db, "workers", uid);
     const snap = await getDoc(ref);
-    const existing = snap.exists()
-      ? extractWebPushSubscriptions(snap.data() as Record<string, unknown>)
-      : [];
+    const rawData = snap.exists() ? (snap.data() as Record<string, unknown>) : undefined;
+    const existing = extractWebPushSubscriptions(rawData);
+    const hasNativeExpoToken = isNativeExpoPushToken(rawData?.expoPushToken);
 
     // Replace matching endpoint and keep up to 4 most recent device subscriptions
     const filtered = existing.filter(
@@ -158,27 +194,98 @@ async function saveSubscriptionToWorkerDoc(
     );
     const next = [entry, ...filtered].slice(0, 4);
 
-    // 1. Always write to `expoPushToken` with `webp:` prefix because `expoPushToken` is allowed
-    // by `changedOnly` in all versions of Firestore security rules.
-    await updateDoc(ref, {
-      expoPushToken: `webp:${JSON.stringify(next)}`,
-    });
-
-    // 2. Also write to `webPushSubscriptions` when the updated Firestore rules are deployed.
-    await updateDoc(ref, {
-      webPushSubscriptions: next,
-      webPushUpdatedAt: serverTimestamp(),
-    }).catch(() => {});
+    // 1. Primary path: save to `webPushSubscriptions` + `webPushUpdatedAt` (never clobbers native Expo token)
+    try {
+      await updateDoc(ref, {
+        webPushSubscriptions: next,
+        webPushUpdatedAt: serverTimestamp(),
+      });
+      return entry;
+    } catch (primaryErr) {
+      // 2. Fallback for older Firestore rules ONLY if `expoPushToken` is NOT a native Expo APK token
+      if (!hasNativeExpoToken) {
+        await updateDoc(ref, {
+          expoPushToken: `webp:${JSON.stringify(next)}`,
+        });
+        return entry;
+      }
+      console.warn("[WebPush] Primary save failed & native expoPushToken protected:", primaryErr);
+      return null;
+    }
   } catch (err) {
     console.warn("[WebPush] Could not save subscription to Firestore:", err);
+    return null;
   }
-
-  return entry;
 }
 
 /**
- * Interactive subscription flow: requests permission, subscribes to PushManager,
- * and saves the subscription to `workers/{uid}`.
+ * Persists a rotated subscription forwarded from the Service Worker's
+ * `pushsubscriptionchange` handler.
+ */
+export async function saveRotatedSubscription(
+  db: Firestore,
+  uid: string,
+  subJson: PushSubscriptionJSON,
+): Promise<boolean> {
+  const saved = await saveSubscriptionToWorkerDoc(db, uid, subJson);
+  return Boolean(saved);
+}
+
+/**
+ * Removes expired 404/410 Web Push endpoints and `DeviceNotRegistered` native Expo
+ * tokens from `workers/{uid}` so dead entries don't crowd out the 4-device cap.
+ */
+export async function pruneDeadWorkerPushTargets(
+  db: Firestore,
+  uid: string,
+  goneEndpoints: string[],
+  invalidExpoTokens: string[] = [],
+): Promise<void> {
+  if (!uid || (goneEndpoints.length === 0 && invalidExpoTokens.length === 0)) return;
+  const goneSet = new Set(goneEndpoints);
+  const invalidExpoSet = new Set(invalidExpoTokens);
+
+  try {
+    const ref = doc(db, "workers", uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+
+    if (goneSet.size > 0 && Array.isArray(data.webPushSubscriptions)) {
+      const prev = extractWebPushSubscriptions({ webPushSubscriptions: data.webPushSubscriptions });
+      const remaining = prev.filter((s) => !goneSet.has(s.endpoint));
+      if (remaining.length !== prev.length) {
+        patch.webPushSubscriptions = remaining;
+        patch.webPushUpdatedAt = serverTimestamp();
+      }
+    }
+
+    if (goneSet.size > 0 && typeof data.expoPushToken === "string" && data.expoPushToken.startsWith("webp:")) {
+      const legacySubs = extractWebPushSubscriptions({ expoPushToken: data.expoPushToken });
+      const remainingLegacy = legacySubs.filter((s) => !goneSet.has(s.endpoint));
+      if (remainingLegacy.length !== legacySubs.length) {
+        patch.expoPushToken = remainingLegacy.length > 0 ? `webp:${JSON.stringify(remainingLegacy)}` : "";
+      }
+    }
+
+    if (invalidExpoSet.size > 0 && isNativeExpoPushToken(data.expoPushToken)) {
+      if (invalidExpoSet.has(data.expoPushToken.trim())) {
+        patch.expoPushToken = "";
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await updateDoc(ref, patch);
+    }
+  } catch {
+    /* ignore permission errors when pruning peer worker docs */
+  }
+}
+
+/**
+ * Interactive subscription flow: requests permission, verifies VAPID key & expiration,
+ * subscribes to PushManager, and saves the subscription to `workers/{uid}`.
  */
 export async function subscribeWorkerWebPush(
   db: Firestore,
@@ -208,14 +315,35 @@ export async function subscribeWorkerWebPush(
   try {
     const appServerKey = urlBase64ToUint8Array(DEFAULT_VAPID_PUBLIC_KEY);
     let sub = await reg.pushManager.getSubscription();
+
+    if (sub) {
+      const isExpired =
+        typeof sub.expirationTime === "number" &&
+        Number.isFinite(sub.expirationTime) &&
+        sub.expirationTime <= Date.now() + 60_000;
+      const existingKeyBuf = sub.options?.applicationServerKey;
+      const keyMismatch =
+        existingKeyBuf instanceof ArrayBuffer &&
+        !uint8ArraysEqual(new Uint8Array(existingKeyBuf), appServerKey);
+
+      if (isExpired || keyMismatch) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
+
     if (!sub) {
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: appServerKey.buffer as ArrayBuffer,
       });
     }
+
     const saved = await saveSubscriptionToWorkerDoc(db, uid, sub.toJSON());
-    return { ok: true, subscription: saved ?? undefined };
+    if (!saved) {
+      return { ok: false, reason: "save_failed" };
+    }
+    return { ok: true, subscription: saved };
   } catch (err) {
     console.warn("[WebPush] pushManager.subscribe error:", err);
     return { ok: false, reason: "subscribe_failed" };
@@ -249,12 +377,16 @@ export async function showBackgroundNotification(payload: {
   tab?: string;
   taskId?: string;
   tag?: string;
+  dedupe?: boolean;
   urgent?: boolean;
+  requireInteraction?: boolean;
 }): Promise<void> {
   if (typeof window === "undefined" || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
 
-  const uniqueTag = `${payload.tag || payload.taskId || "mft"}-${Date.now()}`;
+  const baseTag = payload.tag || payload.taskId || "mft";
+  const resolvedTag = payload.dedupe && payload.tag ? baseTag : `${baseTag}-${Date.now()}`;
+  const requireInteraction = payload.requireInteraction !== false;
 
   try {
     const reg = await navigator.serviceWorker?.getRegistration("/");
@@ -264,17 +396,26 @@ export async function showBackgroundNotification(payload: {
           body: payload.body,
           icon: "/icons/icon-192.png",
           badge: "/icons/icon-192.png",
-          tag: uniqueTag,
+          tag: resolvedTag,
           silent: false,
-          requireInteraction: Boolean(payload.urgent),
-          data: { url: payload.url || "/dashboard", tab: payload.tab, taskId: payload.taskId },
+          requireInteraction,
+          data: {
+            url: payload.url || (payload.tab ? `/dashboard?tab=${payload.tab}` : "/dashboard"),
+            tab: payload.tab || null,
+            taskId: payload.taskId || null,
+          },
         });
         return;
       } catch {
         await reg.showNotification(payload.title, {
           body: payload.body,
           icon: "/icons/icon-192.png",
-          data: { url: payload.url || "/dashboard", tab: payload.tab, taskId: payload.taskId },
+          tag: resolvedTag,
+          data: {
+            url: payload.url || (payload.tab ? `/dashboard?tab=${payload.tab}` : "/dashboard"),
+            tab: payload.tab || null,
+            taskId: payload.taskId || null,
+          },
         });
         return;
       }
@@ -282,7 +423,7 @@ export async function showBackgroundNotification(payload: {
     if (reg && reg.active) {
       reg.active.postMessage({
         type: "SHOW_LOCAL_NOTIFICATION",
-        payload: { ...payload, tag: uniqueTag },
+        payload: { ...payload, tag: resolvedTag, requireInteraction },
       });
       return;
     }
@@ -294,7 +435,7 @@ export async function showBackgroundNotification(payload: {
     new Notification(payload.title, {
       body: payload.body,
       icon: "/icons/icon-192.png",
-      tag: uniqueTag,
+      tag: resolvedTag,
     });
   } catch {
     /* mobile browsers require ServiceWorkerRegistration.showNotification */
@@ -302,7 +443,8 @@ export async function showBackgroundNotification(payload: {
 }
 
 /**
- * Sends a real Web Push notification to one or more workers via `/api/web-push`.
+ * Sends a real Web Push + native Expo Push notification to one or more workers
+ * via `/api/web-push` and `/api/expo-push`, with `keepalive: true` and dead-endpoint cleanup.
  */
 export async function sendWebPushToWorkers(
   db: Firestore,
@@ -313,27 +455,44 @@ export async function sendWebPushToWorkers(
     tab?: string;
     taskId?: string;
     url?: string;
+    tag?: string;
+    dedupe?: boolean;
     urgent?: boolean;
+    requireInteraction?: boolean;
+    topic?: string;
     delayMs?: number;
+    channelId?: string;
+    /** Only allow localStorage self-fallback for explicit self-test buttons (never peer sends). */
+    allowLocalFallback?: boolean;
   },
-): Promise<{ sent: number }> {
+): Promise<{ sent: number; failed: number; goneEndpoints: string[] }> {
   const subMap = new Map<string, StoredPushSubscription>();
+  const endpointOwners = new Map<string, Set<string>>();
+  const expoTokens = new Map<string, Set<string>>();
 
   for (const uid of opts.recipientUids) {
     try {
       const snap = await getDoc(doc(db, "workers", uid));
       if (!snap.exists()) continue;
-      const extracted = extractWebPushSubscriptions(snap.data() as Record<string, unknown>);
+      const data = snap.data() as Record<string, unknown>;
+      const extracted = extractWebPushSubscriptions(data);
       for (const s of extracted) {
         subMap.set(s.endpoint, s);
+        if (!endpointOwners.has(s.endpoint)) endpointOwners.set(s.endpoint, new Set());
+        endpointOwners.get(s.endpoint)!.add(uid);
+      }
+      const nativeTokens = extractNativeExpoTokens(data);
+      for (const tok of nativeTokens) {
+        if (!expoTokens.has(tok)) expoTokens.set(tok, new Set());
+        expoTokens.get(tok)!.add(uid);
       }
     } catch {
       /* ignore */
     }
   }
 
-  // Fallback to local device subscription if testing on the current device
-  if (subMap.size === 0 && typeof window !== "undefined") {
+  // Only fall back to local device subscription when explicitly requested (e.g. self lock-screen test)
+  if (subMap.size === 0 && opts.allowLocalFallback === true && typeof window !== "undefined") {
     try {
       const raw = localStorage.getItem(LOCAL_SUB_KEY);
       if (raw) {
@@ -348,33 +507,128 @@ export async function sendWebPushToWorkers(
   }
 
   const allSubs = Array.from(subMap.values());
-  if (allSubs.length === 0) return { sent: 0 };
-
-  try {
-    const res = await fetch("/api/web-push", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subscriptions: allSubs,
-        delayMs: opts.delayMs,
-        payload: {
-          title: opts.title,
-          body: opts.body,
-          url: opts.url || (opts.tab ? `/dashboard?tab=${opts.tab}` : "/dashboard"),
-          tab: opts.tab,
-          taskId: opts.taskId,
-          urgent: opts.urgent,
-        },
-      }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { sent?: number };
-      return { sent: data.sent ?? 0 };
-    }
-  } catch (err) {
-    console.warn("[WebPush] sendWebPushToWorkers failed:", err);
+  const allExpoTokens = Array.from(expoTokens.keys());
+  if (allSubs.length === 0 && allExpoTokens.length === 0) {
+    return { sent: 0, failed: 0, goneEndpoints: [] };
   }
-  return { sent: 0 };
+
+  const targetUrl = opts.url || (opts.tab ? `/dashboard?tab=${opts.tab}` : "/dashboard");
+  let totalSent = 0;
+  let totalFailed = 0;
+  const goneEndpoints: string[] = [];
+  const invalidExpoTokens: string[] = [];
+
+  const tasks: Promise<void>[] = [];
+
+  if (allSubs.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const payloadStr = JSON.stringify({
+            subscriptions: allSubs,
+            delayMs: opts.delayMs,
+            payload: {
+              title: opts.title,
+              body: opts.body,
+              url: targetUrl,
+              tab: opts.tab,
+              taskId: opts.taskId,
+              tag: opts.tag,
+              dedupe: Boolean(opts.dedupe),
+              urgent: Boolean(opts.urgent),
+              requireInteraction: opts.requireInteraction !== false,
+              topic: opts.topic,
+            },
+          });
+          const res = await fetch("/api/web-push", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            keepalive: payloadStr.length < 60_000,
+            body: payloadStr,
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              sent?: number;
+              failed?: number;
+              goneEndpoints?: string[];
+            };
+            totalSent += data.sent ?? 0;
+            totalFailed += data.failed ?? 0;
+            if (Array.isArray(data.goneEndpoints)) {
+              goneEndpoints.push(...data.goneEndpoints);
+            }
+          } else {
+            totalFailed += allSubs.length;
+          }
+        } catch (err) {
+          totalFailed += allSubs.length;
+          console.warn("[WebPush] sendWebPushToWorkers failed:", err);
+        }
+      })(),
+    );
+  }
+
+  if (allExpoTokens.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const messages = allExpoTokens.map((to) => ({
+            to,
+            title: opts.title,
+            body: opts.body,
+            urgent: Boolean(opts.urgent),
+            channelId: opts.channelId || (opts.urgent ? "urgent" : "default"),
+            data: {
+              url: targetUrl,
+              tab: opts.tab || "tasks",
+              taskId: opts.taskId || "",
+            },
+          }));
+          const payloadStr = JSON.stringify({ messages });
+          const res = await fetch("/api/expo-push", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            keepalive: payloadStr.length < 60_000,
+            body: payloadStr,
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              sent?: number;
+              failed?: number;
+              invalidTokens?: string[];
+            };
+            totalSent += data.sent ?? 0;
+            totalFailed += data.failed ?? 0;
+            if (Array.isArray(data.invalidTokens)) {
+              invalidExpoTokens.push(...data.invalidTokens);
+            }
+          }
+        } catch (err) {
+          console.warn("[ExpoPush] sendWebPushToWorkers expo delivery failed:", err);
+        }
+      })(),
+    );
+  }
+
+  await Promise.all(tasks);
+
+  // Best-effort dead-endpoint / dead-Expo-token pruning
+  if (goneEndpoints.length > 0 || invalidExpoTokens.length > 0) {
+    const affectedUids = new Set<string>();
+    for (const ep of goneEndpoints) {
+      endpointOwners.get(ep)?.forEach((u) => affectedUids.add(u));
+    }
+    for (const tok of invalidExpoTokens) {
+      expoTokens.get(tok)?.forEach((u) => affectedUids.add(u));
+    }
+    await Promise.all(
+      Array.from(affectedUids).map((uid) =>
+        pruneDeadWorkerPushTargets(db, uid, goneEndpoints, invalidExpoTokens),
+      ),
+    );
+  }
+
+  return { sent: totalSent, failed: totalFailed, goneEndpoints };
 }
 
 /**
@@ -389,14 +643,23 @@ export async function sendWebPushToAdmins(
     body: string;
     url?: string;
     taskId?: string;
+    tag?: string;
+    dedupe?: boolean;
     urgent?: boolean;
+    requireInteraction?: boolean;
+    topic?: string;
   },
 ): Promise<void> {
   const subMap = new Map<string, StoredPushSubscription>();
 
   const collectFromDoc = (data: Record<string, unknown> | undefined) => {
     if (!data) return;
-    const role = data.role as "super_admin" | "ops_admin" | "account_manager" | "hr_admin" | undefined;
+    const role = data.role as
+      | "super_admin"
+      | "ops_admin"
+      | "account_manager"
+      | "hr_admin"
+      | undefined;
     if (role && !opts.roles.includes(role)) return;
 
     if (Array.isArray(data.subscriptions)) {
@@ -436,19 +699,25 @@ export async function sendWebPushToAdmins(
   if (allSubs.length === 0) return;
 
   try {
+    const payloadStr = JSON.stringify({
+      subscriptions: allSubs,
+      payload: {
+        title: opts.title,
+        body: opts.body,
+        url: opts.url || "/admin",
+        taskId: opts.taskId,
+        tag: opts.tag,
+        dedupe: Boolean(opts.dedupe),
+        urgent: Boolean(opts.urgent),
+        requireInteraction: opts.requireInteraction !== false,
+        topic: opts.topic,
+      },
+    });
     await fetch("/api/web-push", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subscriptions: allSubs,
-        payload: {
-          title: opts.title,
-          body: opts.body,
-          url: opts.url || "/admin",
-          taskId: opts.taskId,
-          urgent: opts.urgent,
-        },
-      }),
+      keepalive: payloadStr.length < 60_000,
+      body: payloadStr,
     });
   } catch (err) {
     console.warn("[WebPush] sendWebPushToAdmins failed:", err);

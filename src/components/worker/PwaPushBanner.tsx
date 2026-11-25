@@ -7,6 +7,7 @@ import {
   isIosDevice,
   isStandalonePwa,
   isWebPushSupported,
+  saveRotatedSubscription,
   sendWebPushToWorkers,
   showBackgroundNotification,
   subscribeWorkerWebPush,
@@ -64,12 +65,22 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
     if (!mounted || !db || !uid) return;
     syncWorkerWebPushIfGranted(db, uid)
       .then((ok) => {
-        if (ok) {
-          setSubscribed(true);
-          setPermission(getNotificationPermission());
-        }
+        setSubscribed(ok);
+        setPermission(getNotificationPermission());
       })
       .catch(() => {});
+
+    // Persist rotated subscriptions from SW `pushsubscriptionchange`
+    const onSwMessage = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (msg && msg.type === "MFT_PUSH_SUBSCRIPTION_CHANGED" && msg.subscription) {
+        void saveRotatedSubscription(db, uid, msg.subscription).then((saved) => {
+          if (saved) setSubscribed(true);
+        });
+      }
+    };
+    navigator.serviceWorker?.addEventListener("message", onSwMessage);
+    return () => navigator.serviceWorker?.removeEventListener("message", onSwMessage);
   }, [mounted, db, uid]);
 
   const handleEnablePush = useCallback(async () => {
@@ -84,6 +95,8 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
           title: "MFT Notifications Enabled 🔔",
           body: "تم تفعيل إشعارات شاشة القفل والخلفية بنجاح!",
           tab: "tasks",
+          tag: "mft-push-enabled",
+          dedupe: true,
         });
         toast.success("Background notifications enabled 🔔", {
           description: "تم تفعيل الإشعارات في الخلفية بنجاح — ستصلك التنبيهات حتى والتطبيق مغلق.",
@@ -91,12 +104,22 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
         });
       } else if (res.reason === "ios_needs_install") {
         toast.info("Install to Home Screen first", {
-          description: "على أجهزة iPhone: اضغط زر المشاركة (Share ↑) ثم اختر Add to Home Screen لتفعيل الإشعارات.",
+          description:
+            "على أجهزة iPhone: اضغط زر المشاركة (Share ↑) ثم اختر Add to Home Screen لتفعيل الإشعارات.",
           duration: 8000,
         });
       } else if (res.reason === "permission_denied") {
         toast.error("Notification permission blocked", {
-          description: "Please allow notifications for this site in your browser/phone settings.",
+          description: ios
+            ? "On iPhone: Settings → Notifications → MFT Worker → Allow Notifications."
+            : "On Android/Chrome: Tap the lock icon next to the URL → Permissions → Notifications → Allow.",
+          duration: 9000,
+        });
+      } else if (res.reason === "save_failed") {
+        toast.error("Could not save push subscription", {
+          description:
+            "Permission was granted, but saving to the server failed. Check your internet connection and tap Enable again.",
+          duration: 8000,
         });
       } else {
         toast.error("Could not enable background push", {
@@ -106,7 +129,7 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
     } finally {
       setBusy(false);
     }
-  }, [db, uid]);
+  }, [db, uid, ios]);
 
   const handleInstallClick = useCallback(async () => {
     if (!installPrompt) return;
@@ -129,19 +152,46 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
     if (!db || !uid) return;
     setTesting(true);
     try {
-      await subscribeWorkerWebPush(db, uid);
+      const subRes = await subscribeWorkerWebPush(db, uid);
+      if (!subRes.ok) {
+        setSubscribed(false);
+        toast.error("Push subscription not active", {
+          description:
+            subRes.reason === "save_failed"
+              ? "Failed to save device push token to server. Please check connection and retry."
+              : "Please re-enable notifications first.",
+        });
+        return;
+      }
+      setSubscribed(true);
       toast.info("🔒 Lock your phone screen now! · اقفل شاشة الهاتف الآن!", {
-        description: "سيصلك إشعار على شاشة القفل خلال 4 ثوانٍ... (Sending push in 4 seconds so you can lock your screen)",
+        description:
+          "سيصلك إشعار على شاشة القفل خلال 4 ثوانٍ... (Sending push in 4 seconds so you can lock your screen)",
         duration: 5000,
       });
-      await sendWebPushToWorkers(db, {
+      const result = await sendWebPushToWorkers(db, {
         recipientUids: [uid],
         title: "MFT Lock Screen Alert 🔔",
-        body: `مرحبًا ${workerName || ""}! إشعارات شاشة القفل تعمل بنجاح على هاتفك.`,
+        body: `مرحبًا ${workerName || ""}! إشعارات شاشة القفل تعمل بنجاح على هاتفك حتى والموقع مغلق.`,
         tab: "tasks",
+        tag: "mft-lock-screen-test",
         urgent: true,
+        requireInteraction: true,
         delayMs: 4000,
+        allowLocalFallback: true,
       });
+      if (result.sent > 0) {
+        toast.success("Lock screen push delivered ✓", {
+          description: `Delivered to ${result.sent} active device endpoint${result.sent === 1 ? "" : "s"}.`,
+        });
+      } else {
+        setSubscribed(false);
+        toast.error("Test push failed to deliver", {
+          description:
+            "Your browser endpoint may have expired. Tap Enable Notifications to register this device again.",
+          duration: 8000,
+        });
+      }
     } catch {
       toast.error("Could not send test push");
     } finally {
@@ -161,6 +211,7 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
   if (!mounted || !uid) return null;
 
   const needsIosInstall = ios && !standalone;
+  const isDenied = permission === "denied";
   const needsPushEnable = pushSupported && (permission !== "granted" || !subscribed);
   const canInstallChrome = Boolean(installPrompt) && !standalone;
 
@@ -170,7 +221,9 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs">
         <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-          <span className="font-semibold">Background &amp; Lock Screen Push Active · إشعارات شاشة القفل مفعّلة</span>
+          <span className="font-semibold">
+            Background &amp; Lock Screen Push Active · إشعارات شاشة القفل مفعّلة
+          </span>
         </div>
         <button
           type="button"
@@ -197,7 +250,9 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
             <p className="text-sm font-bold text-[var(--mft-text)]">
               {needsIosInstall
                 ? "Install MFT App for Background Notifications · ثبّت التطبيق لتفعيل الإشعارات في الخلفية"
-                : "Enable Background Mobile Notifications · تفعيل الإشعارات في الخلفية"}
+                : isDenied
+                  ? "Notifications Blocked in Browser Settings · الإشعارات محظورة من إعدادات المتصفح"
+                  : "Enable Background Mobile Notifications · تفعيل الإشعارات في الخلفية"}
             </p>
           </div>
 
@@ -215,15 +270,28 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
                 لتصلك جميع الإشعارات في الخلفية حتى والهاتف مغلق.
               </p>
               <p>
-                On iPhone/iPad Safari, tap <strong>Share ↑</strong> →{" "}
+                On iPhone/iPad Safari (iOS 16.4+), tap <strong>Share ↑</strong> →{" "}
                 <strong>&ldquo;Add to Home Screen&rdquo;</strong>, then open MFT from your Home Screen and tap Enable Notifications.
+              </p>
+            </div>
+          ) : isDenied ? (
+            <div className="space-y-1 text-xs text-[var(--mft-muted)]">
+              <p dir="rtl" className="font-medium text-[var(--mft-text)]">
+                {ios
+                  ? "على الآيفون: افتح الإعدادات (Settings) ← الإشعارات (Notifications) ← MFT Worker ← فعّل السماح بالإشعارات (Allow Notifications) ثم أعد تحميل التطبيق."
+                  : "على أندرويد / Chrome: اضغط على أيقونة القفل أو الإعدادات بجانب رابط الموقع ← الأذونات (Permissions) ← الإشعارات (Notifications) ← سماح (Allow) ثم أعد التحميل."}
+              </p>
+              <p>
+                {ios
+                  ? "iPhone: Settings → Notifications → MFT Worker → Allow Notifications, then reopen the app."
+                  : "Android Chrome: Tap the site settings icon in the address bar → Permissions → Notifications → Allow."}
               </p>
             </div>
           ) : (
             <p className="text-xs text-[var(--mft-muted)]">
-              Get instant alerts for new tasks, chat messages, routine check-ins, and HR approvals even when Chrome/Safari is in the background or your phone is locked.
+              Get persistent alerts for shift reminders, auto clock-out, new tasks, chat messages, and HR approvals even when Chrome/Safari is closed or your phone is locked.
               <span className="block mt-0.5 font-medium text-[var(--mft-text)]" dir="rtl">
-                استقبل تنبيهات المهام والرسائل والموافقات فورًا على هاتفك حتى والتطبيق في الخلفية.
+                استقبل تنبيهات الشيفت والانصراف التلقائي والمهام والرسائل فورًا على هاتفك وتبقى على الشاشة حتى والموقع مغلق.
               </span>
             </p>
           )}
@@ -239,7 +307,7 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
               📲 Install App · تثبيت التطبيق
             </button>
           )}
-          {needsPushEnable && (
+          {needsPushEnable && !isDenied && (
             <button
               type="button"
               onClick={() => void handleEnablePush()}

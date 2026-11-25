@@ -7,6 +7,7 @@ import { createUserWithEmailAndPassword } from "firebase/auth";
 import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import { getFirebase, isFirebaseConfigured } from "@/lib/firebase";
 import { mapAuthError } from "@/lib/auth-errors";
+import { cairoYmd } from "@/lib/worker/cairoTime";
 import FirebaseSetupWarning from "./FirebaseSetupWarning";
 import WorkerAuthShell from "./WorkerAuthShell";
 
@@ -55,7 +56,7 @@ export default function RegisterForm() {
   const [skills, setSkills] = useState("");
   const [portfolioLink, setPortfolioLink] = useState("");
   const [netspend] = useState("");
-  const [hireDate, setHireDate] = useState(() => new Date().toISOString().split("T")[0]);
+  const [hireDate, setHireDate] = useState(() => cairoYmd());
 
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -135,7 +136,7 @@ export default function RegisterForm() {
 
       const resolvedRole = role === "other" ? customRole.trim() : role;
 
-      const todayYmd = new Date().toISOString().split("T")[0];
+      const todayYmd = cairoYmd();
       await setDoc(doc(fb.db, "workers", user.uid), {
         uid: user.uid,
         firstName: firstName.trim(),
@@ -505,7 +506,7 @@ export default function RegisterForm() {
                 id="hireDate"
                 type="date"
                 value={hireDate}
-                max={new Date().toISOString().split("T")[0]}
+                max={cairoYmd()}
                 onChange={(e) => setHireDate(e.target.value)}
                 required
                 className="brutal-input"
