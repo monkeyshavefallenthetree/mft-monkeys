@@ -12,23 +12,24 @@ import {
   where,
 } from "firebase/firestore";
 import type { DocumentData, Firestore, QueryDocumentSnapshot } from "firebase/firestore";
-import { cairoMinutesOfDay, cairoYmd, formatCairoTime } from "./cairoTime";
+import { cairoDayGap, cairoMinutesOfDay, cairoYmd, formatCairoTime } from "./cairoTime";
 import {
+  CHECKIN_TRIGGER_MS,
   computeAllowedShiftMs,
   evaluateShiftLifecycle,
+  resolveTodayOvertimeMinutes,
   type AutoClockOutReason,
 } from "./shiftLifecycle";
 import type { HrSettings } from "./hrShared";
 
 /**
- * A worker's attendance record for one Cairo calendar day.
+ * A worker's attendance record for one Cairo calendar day (strictly ONE regular shift per day).
  *
- * A day can contain several work *segments* (clock in → clock out → clock in
- * again after a break). `priorMs` (`bankedWorkTime` in Firestore) is the time
- * already banked from earlier closed segments and `segmentStart` (`segmentStartAt`
- * in Firestore) is when the currently running segment began, so
- * `totalWorkTime = priorMs + (now - segmentStart)` never loses elapsed time
- * when a phone screen locks, a tab closes, or the worker logs in from a second device.
+ * `priorMs` (`bankedWorkTime` in Firestore) holds any legacy banked duration and `segmentStart`
+ * (`segmentStartAt` in Firestore) is when the running shift started, so
+ * `totalWorkTime = priorMs + (now - segmentStart)` never loses elapsed time when a phone screen
+ * locks, a tab closes, or the worker attaches from a second device. Once ended (`isActive: false`),
+ * today's shift cannot be reopened.
  */
 export type WorkSessionState = {
   id: string;
@@ -49,12 +50,24 @@ export type WorkSessionState = {
   allowedShiftMs?: number;
   autoClockedOut?: boolean;
   autoClockOutReason?: AutoClockOutReason | null;
+  /** Authoritative epoch ms of last confirmed 2h check-in (or segment start). */
+  lastActiveCheckAtMs?: number | null;
   /** Notification deduplication markers synced from Firestore. */
   checkInNotifiedForAtMs?: number | null;
   idleNotifiedForAtMs?: number | null;
   shiftWarningNotifiedForMs?: number | null;
   shiftCompleteNotifiedForMs?: number | null;
   autoClockOutNotifiedAtMs?: number | null;
+};
+
+export type InitWorkSessionResult =
+  | { status: "started" | "attached"; state: WorkSessionState }
+  | { status: "already_completed_today"; state: WorkSessionState };
+
+export type EndWorkSessionResult = {
+  state: WorkSessionState;
+  /** True ONLY when this transaction actually transitioned `isActive: true -> false`. */
+  didTransition: boolean;
 };
 
 export type RemoteTodaySession = {
@@ -71,6 +84,8 @@ export type EndWorkSessionOptions = {
   reason?: AutoClockOutReason | null;
   cappedLogoutTime?: Date;
   cappedTotalWorkTimeMs?: number;
+  /** Approved shift cap (ms) for manual clock-out totalWorkTime capping. */
+  maxTotalWorkTimeMs?: number;
   markAutoClockOutNotified?: boolean;
 };
 
@@ -79,6 +94,7 @@ export type ReconciledPastSession = {
   date: string;
   cappedLogoutMs: number;
   cappedTotalWorkTimeMs: number;
+  didTransition: boolean;
   shouldSendAutoClockOutPush: boolean;
 };
 
@@ -308,6 +324,7 @@ export function buildRemoteTodaySession(
         data.autoClockOutReason === "shift_limit_reached" || data.autoClockOutReason === "past_day_unclosed"
           ? data.autoClockOutReason
           : null,
+      lastActiveCheckAtMs: lastCheckInMs,
       checkInNotifiedForAtMs: toFiniteMs(data.checkInNotifiedForAtMs),
       idleNotifiedForAtMs: toFiniteMs(data.idleNotifiedForAtMs),
       shiftWarningNotifiedForMs: toFiniteMs(data.shiftWarningNotifiedForMs),
@@ -331,7 +348,7 @@ export function workedMs(
   const running = session.isActive ? Math.max(0, now - session.segmentStart.getTime()) : 0;
   const raw = safePrior + running;
   if (typeof capMs === "number" && Number.isFinite(capMs) && capMs > 0) {
-    return Math.min(raw, Math.max(safePrior, capMs));
+    return Math.min(raw, capMs);
   }
   return raw;
 }
@@ -412,13 +429,22 @@ export function subscribeTodayWorkSession(
 /**
  * Finds and atomically auto-closes any unclosed (`isActive == true`) sessions belonging
  * to `uid` from previous Cairo calendar days (`date < todayCairoYmd`), capping their
- * logout time and `totalWorkTime` to the shift limit / end of that Cairo day.
+ * logout time and `totalWorkTime` to the approved shift limit / end of that Cairo day.
+ *
+ * Truthfulness & rule guarantees:
+ * - Runs each close inside `runTransaction` verifying `isActive === true` so duplicate tabs
+ *   and server cron never double-notify.
+ * - Ghost/corrupt docs missing `startTime` & `loginTime` are silently cleaned up (no push).
+ * - Past sessions older than 2 Cairo days are closed silently (no stale-history push spam).
+ * - Uses ONLY admin-approved overtime from `approvedExceptions` (default 0; never trusts
+ *   unverified `workSessions.overtimeMinutes`) and never mutates forbidden rule keys.
  */
 export async function reconcileStalePastSessions(
   db: Firestore,
   uid: string,
   hrSettings?: Partial<HrSettings> | null,
   nowMs: number = Date.now(),
+  approvedExceptions?: ReadonlyArray<Record<string, unknown>>,
 ): Promise<ReconciledPastSession[]> {
   if (!uid) return [];
   const todayCairo = cairoYmd(new Date(nowMs));
@@ -432,80 +458,129 @@ export async function reconcileStalePastSessions(
     );
     const snap = await getDocs(q);
     for (const d of snap.docs) {
-      const data = d.data();
-      if (!isRegularClockInDoc(d.id, data)) continue;
-      const docDate =
-        typeof data.date === "string" && data.date
-          ? data.date
-          : cairoYmd(toDateSafe(data.startTime) ?? toDateSafe(data.loginTime) ?? new Date(nowMs));
-      if (docDate >= todayCairo) continue;
+      const initialData = d.data();
+      if (!isRegularClockInDoc(d.id, initialData)) continue;
+      const initialStart = toDateSafe(initialData.startTime) ?? toDateSafe(initialData.loginTime);
+      const initialDocDate =
+        typeof initialData.date === "string" && initialData.date
+          ? initialData.date
+          : initialStart
+            ? cairoYmd(initialStart)
+            : "";
+      // Only skip if it clearly has a date >= todayCairo AND a valid startTime
+      if (initialDocDate && initialDocDate >= todayCairo && initialStart) continue;
 
-      const startDate = toDateSafe(data.startTime) ?? toDateSafe(data.loginTime) ?? new Date(nowMs);
-      const segStart = toDateSafe(data.segmentStartAt) ?? startDate;
-      const priorMs =
-        typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
-          ? Math.max(0, data.bankedWorkTime)
-          : 0;
-      const stdHours =
-        typeof data.standardHours === "number" && data.standardHours > 0
-          ? data.standardHours
-          : hrSettings?.standardHours || 8;
-      const otMins =
-        typeof data.overtimeMinutes === "number" && data.overtimeMinutes > 0
-          ? data.overtimeMinutes
+      const sessionRef = doc(db, "workSessions", d.id);
+      const txOut = await runTransaction(db, async (tx) => {
+        const freshSnap = await tx.get(sessionRef);
+        if (!freshSnap.exists()) return null;
+        const data = freshSnap.data();
+        if (data.isActive !== true || !isRegularClockInDoc(d.id, data)) return null;
+
+        const startDate = toDateSafe(data.startTime) ?? toDateSafe(data.loginTime);
+        const docDate =
+          typeof data.date === "string" && data.date
+            ? data.date
+            : startDate
+              ? cairoYmd(startDate)
+              : todayCairo;
+
+        // Ghost/corrupt session with missing startTime & loginTime -> silent cleanup
+        if (!startDate) {
+          tx.update(sessionRef, {
+            isActive: false,
+            presenceStatus: "offline",
+            segmentStartAt: null,
+            autoClockedOut: true,
+            autoClockOutReason: "invalid_or_unapproved_cleanup",
+            autoClockedOutAt: serverTimestamp(),
+            autoClockOutNotifiedAt: serverTimestamp(),
+            completedAt: serverTimestamp(),
+            lastUpdated: serverTimestamp(),
+          });
+          return {
+            id: d.id,
+            date: docDate,
+            cappedLogoutMs: nowMs,
+            cappedTotalWorkTimeMs: 0,
+            didTransition: true,
+            shouldSendAutoClockOutPush: false,
+          } satisfies ReconciledPastSession;
+        }
+
+        if (docDate >= todayCairo) return null;
+
+        const segStart = toDateSafe(data.segmentStartAt) ?? startDate;
+        const priorMs =
+          typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
+            ? Math.max(0, data.bankedWorkTime)
+            : 0;
+        const stdHours =
+          typeof data.standardHours === "number" && data.standardHours > 0
+            ? data.standardHours
+            : hrSettings?.standardHours || 8;
+        const approvedOtMins = approvedExceptions
+          ? resolveTodayOvertimeMinutes(docDate, approvedExceptions)
           : 0;
 
-      const ev = evaluateShiftLifecycle(
-        {
+        const ev = evaluateShiftLifecycle(
+          {
+            id: d.id,
+            isExternalMission: data.isExternalMission === true,
+            date: docDate,
+            isActive: true,
+            startTimeMs: startDate.getTime(),
+            segmentStartMs: segStart.getTime(),
+            priorMs,
+            presenceStatus: typeof data.presenceStatus === "string" ? data.presenceStatus : null,
+            lastActiveCheckAtMs: toFiniteMs(data.lastActiveCheckAtMs) ?? toFiniteMs(data.lastActiveCheckAt),
+            standardHours: stdHours,
+            autoClockOutNotifiedAtMs: toFiniteMs(data.autoClockOutNotifiedAt),
+          },
+          {
+            nowMs,
+            todayCairoYmd: todayCairo,
+            standardHours: stdHours,
+            overtimeMinutes: approvedOtMins,
+            policy2026Enabled: hrSettings?.policy2026Enabled,
+            shiftStartTime: hrSettings?.shiftStartTime,
+            lateCutoffTime: undefined,
+          },
+        );
+
+        if (ev.action !== "auto_clock_out") return null;
+        const logoutDate = new Date(ev.cappedLogoutMs);
+        const dayGap = cairoDayGap(docDate, todayCairo);
+        const isRecentPast = dayGap >= 1 && dayGap <= 2;
+        const shouldNotify = ev.shouldSendAutoClockOutPush && isRecentPast;
+
+        tx.update(sessionRef, {
+          isActive: false,
+          logoutTime: logoutDate,
+          endTime: logoutDate,
+          bankedWorkTime: ev.cappedTotalWorkTimeMs,
+          totalWorkTime: ev.cappedTotalWorkTimeMs,
+          segmentStartAt: null,
+          presenceStatus: "offline",
+          autoClockedOut: true,
+          autoClockOutReason: "past_day_unclosed",
+          autoClockedOutAt: serverTimestamp(),
+          completedAt: serverTimestamp(),
+          lastUpdated: serverTimestamp(),
+          ...(shouldNotify || !isRecentPast ? { autoClockOutNotifiedAt: serverTimestamp() } : {}),
+        });
+
+        return {
+          id: d.id,
           date: docDate,
-          isActive: true,
-          startTimeMs: startDate.getTime(),
-          segmentStartMs: segStart.getTime(),
-          priorMs,
-          presenceStatus: typeof data.presenceStatus === "string" ? data.presenceStatus : null,
-          lastActiveCheckAtMs: toFiniteMs(data.lastActiveCheckAtMs) ?? toFiniteMs(data.lastActiveCheckAt),
-          standardHours: stdHours,
-          overtimeMinutes: otMins,
-          allowedShiftMs: typeof data.allowedShiftMs === "number" ? data.allowedShiftMs : null,
-          autoClockOutNotifiedAtMs: toFiniteMs(data.autoClockOutNotifiedAt),
-        },
-        {
-          nowMs,
-          todayCairoYmd: todayCairo,
-          standardHours: stdHours,
-          overtimeMinutes: otMins,
-          policy2026Enabled: hrSettings?.policy2026Enabled,
-          shiftStartTime: hrSettings?.shiftStartTime,
-          lateCutoffTime: undefined,
-        },
-      );
-
-      if (ev.action !== "auto_clock_out") continue;
-      const logoutDate = new Date(ev.cappedLogoutMs);
-
-      await updateDoc(doc(db, "workSessions", d.id), {
-        isActive: false,
-        logoutTime: logoutDate,
-        endTime: logoutDate,
-        bankedWorkTime: ev.cappedTotalWorkTimeMs,
-        totalWorkTime: ev.cappedTotalWorkTimeMs,
-        segmentStartAt: null,
-        presenceStatus: "offline",
-        autoClockedOut: true,
-        autoClockOutReason: "past_day_unclosed",
-        autoClockedOutAt: serverTimestamp(),
-        completedAt: serverTimestamp(),
-        lastUpdated: serverTimestamp(),
-        ...(ev.shouldSendAutoClockOutPush ? { autoClockOutNotifiedAt: serverTimestamp() } : {}),
+          cappedLogoutMs: ev.cappedLogoutMs,
+          cappedTotalWorkTimeMs: ev.cappedTotalWorkTimeMs,
+          didTransition: true,
+          shouldSendAutoClockOutPush: shouldNotify,
+        } satisfies ReconciledPastSession;
       });
 
-      reconciled.push({
-        id: d.id,
-        date: docDate,
-        cappedLogoutMs: ev.cappedLogoutMs,
-        cappedTotalWorkTimeMs: ev.cappedTotalWorkTimeMs,
-        shouldSendAutoClockOutPush: ev.shouldSendAutoClockOutPush,
-      });
+      if (txOut) reconciled.push(txOut);
     }
   } catch (err) {
     console.warn("[session] reconcileStalePastSessions warning:", err);
@@ -545,9 +620,18 @@ export function resolveSessionStartClock(opts?: {
 }
 
 /**
- * Transaction-safe clock-in / shift resume for today's Cairo date.
- * Uses `runTransaction` on `workSessions/{uid}_{cairoToday}` so slow or flaky
- * reads can NEVER overwrite an existing `startTime` or wipe `bankedWorkTime` to 0.
+ * Transaction-safe clock-in / active-session attach for today's Cairo date.
+ *
+ * Enforces STRICTLY ONE regular shift per Cairo calendar day:
+ * - If no doc exists yet for `workSessions/{uid}_{cairoToday}` -> creates it atomically
+ *   with `overtimeMinutes: 0`, `isExternalMission: false`, and fires ONE deduped
+ *   `worker_clock_in` admin notification (`dedupeDocId: shift_clockin_${id}`).
+ * - If an active session already exists -> attaches seamlessly (reload / 2nd device)
+ *   without resetting `startTime`, `segmentStartAt`, `bankedWorkTime`, `presenceStatus`,
+ *   or writing forbidden keys (`workerId`, `date`, `overtimeMinutes`, `allowedShiftMs`,
+ *   `isExternalMission`), and does NOT fire a duplicate clock-in admin notification.
+ * - If today's session already ended (`isActive: false`) -> REFUSES to reopen with ZERO
+ *   Firestore writes and ZERO notifications, returning `{ status: "already_completed_today", state }`.
  */
 export async function initWorkSession(
   db: Firestore,
@@ -568,9 +652,10 @@ export async function initWorkSession(
     /** Current server-aligned epoch ms (avoids local device clock skew in initial elapsed time). */
     nowMs?: number;
     hrSettings?: Partial<HrSettings> | null;
+    /** Approved-only overtime minutes (informational for local live elapsed cap on attach; NEVER written to Firestore on create/update). */
     overtimeMinutes?: number;
   },
-): Promise<WorkSessionState | null> {
+): Promise<InitWorkSessionResult | null> {
   const { clickNow, nowMs: resolvedNowMs, initialElapsedMs } = resolveSessionStartClock({
     requestedStartTime: shiftPlan?.requestedStartTime,
     nowMs: shiftPlan?.nowMs,
@@ -605,48 +690,59 @@ export async function initWorkSession(
     shiftPlan.hrSettings.standardHours > 0
       ? shiftPlan.hrSettings.standardHours
       : 8;
-  const initialOtMins = Math.max(0, Number(shiftPlan?.overtimeMinutes) || 0);
+  const approvedOtHint = Math.max(0, Number(shiftPlan?.overtimeMinutes) || 0);
 
-  const sendShiftStartNotification = (isResume: boolean, startRef: Date) => {
+  const sendShiftStartNotification = (sessionId: string, startRef: Date) => {
     if (!worker.uid || !shouldNotify) return;
     const timeStr = formatCairoTime(startRef);
     import("./adminNotifications")
       .then(({ notifyAdmins }) =>
         notifyAdmins(db, {
-          targetRoles: ["super_admin", "account_manager", "ops_admin", "hr_admin"],
+          targetRoles: ["super_admin", "ops_admin", "hr_admin"],
           category: "task",
-          eventType: isResume ? "worker_shift_resumed" : "worker_clock_in",
-          title: isResume
-            ? `▶️ استئناف الشيفت وتحديد المهام: ${fullName}`
-            : `🟢 بدء الشيفت واختيار المهام: ${fullName}`,
-          body: `${fullName} ${isResume ? "استأنف الشيفت" : "بدأ الشيفت الآن"} (${timeStr}) وسيعمل على المهام: ${tasksSummaryText}`,
+          eventType: "worker_clock_in",
+          title: `🟢 بدء الشيفت واختيار المهام: ${fullName}`,
+          body: `${fullName} بدأ الشيفت الآن (${timeStr}) وسيعمل على المهام: ${tasksSummaryText}`,
           href: "/admin/work-sessions",
           actorUid: worker.uid,
           actorName: fullName,
+          entityId: sessionId,
+          dedupeDocId: `shift_clockin_${sessionId}`,
           urgent: true,
         }),
       )
       .catch(() => {});
   };
 
-  // Check if a legacy non-deterministic doc for today already exists and is active
+  // Pre-check any existing regular session for today (including legacy non-deterministic doc IDs)
   const deterministicId = `${worker.uid}_${today}`;
   let targetDocId = deterministicId;
   try {
     const existingRemote = await fetchTodayWorkSession(db, worker.uid, clickNow);
-    if (existingRemote && existingRemote.state.id !== deterministicId) {
-      targetDocId = existingRemote.state.id;
+    if (existingRemote) {
+      if (!existingRemote.state.isActive) {
+        return { status: "already_completed_today", state: existingRemote.state };
+      }
+      if (existingRemote.state.id !== deterministicId) {
+        targetDocId = existingRemote.state.id;
+      }
     }
   } catch {
     // Even if query fails, the transaction below reads `deterministicId` authoritatively
-    // before deciding whether to create or resume, so existing data is NEVER wiped.
+    // before deciding whether to create, attach, or block a second shift.
   }
 
-  const docRef = doc(db, "workSessions", targetDocId);
+  const deterministicRef = doc(db, "workSessions", deterministicId);
+  const targetRef = targetDocId === deterministicId ? deterministicRef : doc(db, "workSessions", targetDocId);
 
   try {
-    const txResult = await runTransaction(db, async (tx) => {
-      const snap = await tx.get(docRef);
+    const txResult = await runTransaction(db, async (tx): Promise<InitWorkSessionResult> => {
+      let docRef = targetRef;
+      let snap = await tx.get(targetRef);
+      if (!snap.exists() && targetDocId !== deterministicId) {
+        docRef = deterministicRef;
+        snap = await tx.get(deterministicRef);
+      }
 
       if (snap.exists()) {
         const data = snap.data();
@@ -656,80 +752,81 @@ export async function initWorkSession(
           toDateSafe(data.createdAt) ??
           clickNow;
         const wasActive = Boolean(data.isActive);
-        const existingOt = Math.max(
-          initialOtMins,
-          typeof data.overtimeMinutes === "number" && Number.isFinite(data.overtimeMinutes)
-            ? data.overtimeMinutes
-            : 0,
-        );
         const effStdHours =
           typeof data.standardHours === "number" && Number.isFinite(data.standardHours) && data.standardHours > 0
             ? data.standardHours
             : standardHours;
-        const allowedShiftMs = computeAllowedShiftMs(effStdHours, existingOt);
+        const allowedShiftMs = computeAllowedShiftMs(effStdHours, approvedOtHint);
 
-        let priorMs = 0;
-        let segmentStart = existingStart;
-        if (wasActive) {
-          const explicitSeg = toDateSafe(data.segmentStartAt);
-          if (explicitSeg) {
-            segmentStart = explicitSeg;
-            priorMs =
-              typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
-                ? Math.max(0, data.bankedWorkTime)
-                : 0;
-          } else {
-            priorMs =
-              typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
-                ? Math.max(0, data.bankedWorkTime)
-                : 0;
-            segmentStart = existingStart;
-          }
-        } else {
-          priorMs = extractDocClosedWorkMs(data);
-          segmentStart = new Date(Math.max(existingStart.getTime(), clickNow.getTime()));
+        // STRICT ONE-SHIFT-PER-DAY GUARD: never reopen an already closed session for today.
+        if (!wasActive) {
+          const closedWorkMs = extractDocClosedWorkMs(data);
+          const closedEnd = toDateSafe(data.logoutTime) ?? toDateSafe(data.endTime) ?? existingStart;
+          return {
+            status: "already_completed_today",
+            state: {
+              id: docRef.id,
+              date: typeof data.date === "string" && data.date ? data.date : today,
+              startTime: existingStart,
+              segmentStart: closedEnd,
+              priorMs: closedWorkMs,
+              isActive: false,
+              workerId: worker.uid,
+              workerName: fullName,
+              presenceStatus: "offline",
+              standardHours: effStdHours,
+              overtimeMinutes: approvedOtHint,
+              allowedShiftMs,
+              autoClockedOut: Boolean(data.autoClockedOut),
+              autoClockOutReason:
+                data.autoClockOutReason === "shift_limit_reached" ||
+                data.autoClockOutReason === "past_day_unclosed"
+                  ? data.autoClockOutReason
+                  : null,
+              lastActiveCheckAtMs:
+                toFiniteMs(data.lastActiveCheckAtMs) ??
+                toFiniteMs(data.lastActiveCheckAt) ??
+                existingStart.getTime(),
+              checkInNotifiedForAtMs: toFiniteMs(data.checkInNotifiedForAtMs),
+              idleNotifiedForAtMs: toFiniteMs(data.idleNotifiedForAtMs),
+              shiftWarningNotifiedForMs: toFiniteMs(data.shiftWarningNotifiedForMs),
+              shiftCompleteNotifiedForMs: toFiniteMs(data.shiftCompleteNotifiedForMs),
+              autoClockOutNotifiedAtMs: toFiniteMs(data.autoClockOutNotifiedAt),
+            },
+          };
         }
 
+        // Attach to already-active shift (reload / 2nd device): preserve startTime, segmentStartAt,
+        // bankedWorkTime, presenceStatus (never un-idle), and NEVER touch rule-protected fields.
+        const explicitSeg = toDateSafe(data.segmentStartAt);
+        const segmentStart = explicitSeg ?? existingStart;
+        const priorMs =
+          typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
+            ? Math.max(0, data.bankedWorkTime)
+            : 0;
         const liveElapsed = Math.min(
           priorMs + Math.max(0, resolvedNowMs - segmentStart.getTime()),
-          Math.max(priorMs, allowedShiftMs),
+          allowedShiftMs,
         );
-        const attendance =
-          typeof data.isLate === "boolean" && typeof data.attendanceStatus === "string"
-            ? { isLate: data.isLate, attendanceStatus: data.attendanceStatus }
-            : computeAttendanceStatus(existingStart, shiftPlan?.hrSettings);
+        const preservedPresence = data.presenceStatus === "idle" ? "idle" : "active";
 
         const updatePayload: Record<string, unknown> = {
-          workerId: worker.uid,
           workerName: fullName,
           workerEmail: worker.email ?? data.workerEmail ?? "",
           ...(worker.department ? { department: worker.department } : {}),
           ...(worker.role ? { role: worker.role } : {}),
-          date: today,
-          isActive: true,
-          presenceStatus: "active",
-          startTime: existingStart,
-          loginTime: existingStart,
-          segmentStartAt: segmentStart,
-          bankedWorkTime: priorMs,
+          presenceStatus: preservedPresence,
           totalWorkTime: liveElapsed,
-          isLate: attendance.isLate,
-          attendanceStatus: attendance.attendanceStatus,
-          standardHours: effStdHours,
-          overtimeMinutes: existingOt,
-          allowedShiftMs,
-          autoClockedOut: false,
-          autoClockOutReason: null,
           lastUpdated: serverTimestamp(),
         };
 
-        if (!wasActive) {
-          updatePayload.lastLoginTime = segmentStart;
-          updatePayload.lastActiveCheckAt = serverTimestamp();
-          updatePayload.lastActiveCheckAtMs = segmentStart.getTime();
-        } else if (!toFiniteMs(data.lastActiveCheckAtMs)) {
-          const fallbackCheckMs = toDateSafe(data.lastActiveCheckAt)?.getTime() ?? segmentStart.getTime();
-          updatePayload.lastActiveCheckAtMs = fallbackCheckMs;
+        const resolvedLastCheckInMs =
+          toFiniteMs(data.lastActiveCheckAtMs) ??
+          toFiniteMs(data.lastActiveCheckAt) ??
+          segmentStart.getTime();
+
+        if (!toFiniteMs(data.lastActiveCheckAtMs)) {
+          updatePayload.lastActiveCheckAtMs = resolvedLastCheckInMs;
         }
 
         if (shiftPlan) {
@@ -741,34 +838,34 @@ export async function initWorkSession(
         tx.update(docRef, updatePayload);
 
         return {
-          wasCreated: false,
-          wasActive,
+          status: "attached",
           state: {
             id: docRef.id,
-            date: today,
+            date: typeof data.date === "string" && data.date ? data.date : today,
             startTime: existingStart,
             segmentStart,
             priorMs,
             isActive: true,
             workerId: worker.uid,
             workerName: fullName,
-            presenceStatus: "active",
+            presenceStatus: preservedPresence,
             standardHours: effStdHours,
-            overtimeMinutes: existingOt,
+            overtimeMinutes: approvedOtHint,
             allowedShiftMs,
             autoClockedOut: false,
             autoClockOutReason: null,
+            lastActiveCheckAtMs: resolvedLastCheckInMs,
             checkInNotifiedForAtMs: toFiniteMs(data.checkInNotifiedForAtMs),
             idleNotifiedForAtMs: toFiniteMs(data.idleNotifiedForAtMs),
             shiftWarningNotifiedForMs: toFiniteMs(data.shiftWarningNotifiedForMs),
             shiftCompleteNotifiedForMs: toFiniteMs(data.shiftCompleteNotifiedForMs),
             autoClockOutNotifiedAtMs: toFiniteMs(data.autoClockOutNotifiedAt),
-          } satisfies WorkSessionState,
+          },
         };
       }
 
-      // Brand-new shift for today
-      const allowedShiftMs = computeAllowedShiftMs(standardHours, initialOtMins);
+      // Brand-new shift for today: ALWAYS create with overtimeMinutes: 0 & isExternalMission: false
+      const baseAllowedShiftMs = computeAllowedShiftMs(standardHours, 0);
       const attendance = computeAttendanceStatus(clickNow, shiftPlan?.hrSettings);
       const initialElapsed = initialElapsedMs;
 
@@ -782,16 +879,17 @@ export async function initWorkSession(
         startTime: clickNow,
         segmentStartAt: clickNow,
         bankedWorkTime: 0,
-        totalWorkTime: Math.min(initialElapsed, allowedShiftMs),
+        totalWorkTime: Math.min(initialElapsed, baseAllowedShiftMs),
         isActive: true,
+        isExternalMission: false,
         presenceStatus: "active",
         lastActiveCheckAt: serverTimestamp(),
         lastActiveCheckAtMs: clickNow.getTime(),
         isLate: attendance.isLate,
         attendanceStatus: attendance.attendanceStatus,
         standardHours,
-        overtimeMinutes: initialOtMins,
-        allowedShiftMs,
+        overtimeMinutes: 0,
+        allowedShiftMs: baseAllowedShiftMs,
         autoClockedOut: false,
         autoClockOutReason: null,
         currentTaskTitle: tasksSummaryText,
@@ -803,8 +901,7 @@ export async function initWorkSession(
       });
 
       return {
-        wasCreated: true,
-        wasActive: false,
+        status: "started",
         state: {
           id: docRef.id,
           date: today,
@@ -816,26 +913,27 @@ export async function initWorkSession(
           workerName: fullName,
           presenceStatus: "active",
           standardHours,
-          overtimeMinutes: initialOtMins,
-          allowedShiftMs,
+          overtimeMinutes: approvedOtHint,
+          allowedShiftMs: computeAllowedShiftMs(standardHours, approvedOtHint),
           autoClockedOut: false,
           autoClockOutReason: null,
+          lastActiveCheckAtMs: clickNow.getTime(),
           checkInNotifiedForAtMs: null,
           idleNotifiedForAtMs: null,
           shiftWarningNotifiedForMs: null,
           shiftCompleteNotifiedForMs: null,
           autoClockOutNotifiedAtMs: null,
-        } satisfies WorkSessionState,
+        },
       };
     });
 
-    if (worker.uid) {
+    if (worker.uid && txResult.status !== "already_completed_today") {
       const workerPayload: Record<string, unknown> = {
         isOnline: true,
-        presenceStatus: "active",
+        presenceStatus: txResult.state.presenceStatus === "idle" ? "idle" : "active",
         lastActiveAt: serverTimestamp(),
       };
-      if (!txResult.wasActive) {
+      if (txResult.status === "started") {
         workerPayload.currentLoginTime = serverTimestamp();
         workerPayload.lastActiveCheckAt = serverTimestamp();
       }
@@ -845,14 +943,12 @@ export async function initWorkSession(
       }
       updateDoc(doc(db, "workers", worker.uid), workerPayload).catch(() => {});
 
-      if (txResult.wasCreated) {
-        sendShiftStartNotification(false, txResult.state.startTime);
-      } else if (!txResult.wasActive) {
-        sendShiftStartNotification(true, txResult.state.segmentStart);
+      if (txResult.status === "started") {
+        sendShiftStartNotification(txResult.state.id, txResult.state.startTime);
       }
     }
 
-    return txResult.state;
+    return txResult;
   } catch (err) {
     console.error("initWorkSession transaction failed:", err);
     return null;
@@ -860,8 +956,9 @@ export async function initWorkSession(
 }
 
 /**
- * Syncs live elapsed work time to Firestore, always capped at `maxTotalWorkTimeMs`
- * (or `session.allowedShiftMs`) so delayed/background tabs never inflate stored hours.
+ * Syncs live elapsed work time to Firestore, capped at `maxTotalWorkTimeMs`
+ * (approved shift duration) so delayed/background tabs never inflate stored hours.
+ * Never writes rule-protected fields (`allowedShiftMs`, `overtimeMinutes`, etc.).
  */
 export async function syncWorkSession(
   db: Firestore,
@@ -870,38 +967,22 @@ export async function syncWorkSession(
 ): Promise<void> {
   if (!session.isActive) return;
   const nowMs = opts?.nowMs ?? Date.now();
-  const capMs = opts?.maxTotalWorkTimeMs ?? session.allowedShiftMs;
+  const capMs =
+    opts?.maxTotalWorkTimeMs ?? computeAllowedShiftMs(session.standardHours ?? 8, 0);
   const totalWorkTime = workedMs(session, nowMs, capMs);
 
-  const patch: Record<string, unknown> = {
-    totalWorkTime,
-    bankedWorkTime: session.priorMs,
-    segmentStartAt: session.segmentStart,
-    lastUpdated: serverTimestamp(),
-  };
-  if (typeof capMs === "number" && Number.isFinite(capMs) && capMs > 0) {
-    patch.allowedShiftMs = capMs;
-  }
-  await updateDoc(doc(db, "workSessions", session.id), patch);
-}
-
-/**
- * Persists updated overtime minutes & allowedShiftMs on today's workSession doc
- * so all devices and the server reconciliation cron agree on the extended shift end.
- */
-export async function updateSessionOvertime(
-  db: Firestore,
-  sessionId: string,
-  overtimeMinutes: number,
-  standardHours = 8,
-): Promise<void> {
-  const safeOt = Math.max(0, Math.round(overtimeMinutes));
-  const allowedShiftMs = computeAllowedShiftMs(standardHours, safeOt);
-  await updateDoc(doc(db, "workSessions", sessionId), {
-    standardHours,
-    overtimeMinutes: safeOt,
-    allowedShiftMs,
-    lastUpdated: serverTimestamp(),
+  const sessionRef = doc(db, "workSessions", session.id);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(sessionRef);
+    if (!snap.exists()) return;
+    const data = snap.data();
+    if (data.isActive !== true || !isRegularClockInDoc(session.id, data)) return;
+    tx.update(sessionRef, {
+      totalWorkTime,
+      bankedWorkTime: session.priorMs,
+      segmentStartAt: session.segmentStart,
+      lastUpdated: serverTimestamp(),
+    });
   });
 }
 
@@ -944,77 +1025,235 @@ export async function markSessionNotificationSent(
 }
 
 /**
- * Closes the running segment reliably. Rejects if Firestore write fails or times out
- * so the UI never claims the worker is clocked out while Firestore still shows `isActive: true`.
+ * Transactionally closes an active shift (`isActive: true -> false`).
+ *
+ * Truthfulness guarantees:
+ * - Only writes and returns `didTransition: true` if Firestore still has `isActive === true`.
+ * - Rejects if the Firestore transaction fails or times out so the UI never claims the
+ *   worker is clocked out while Firestore still shows `isActive: true`.
+ * - On manual clock-out (`!opts?.autoClockOut`) when `didTransition === true`, emits ONE
+ *   deduped `worker_clock_out` notification to admins (`dedupeDocId: shift_clockout_${id}`).
+ * - Never writes rule-protected keys (`overtimeMinutes`, `allowedShiftMs`, `workerId`, `date`).
  */
 export async function endWorkSession(
   db: Firestore,
   session: WorkSessionState,
   opts?: EndWorkSessionOptions,
-): Promise<WorkSessionState> {
+): Promise<EndWorkSessionResult> {
   const logoutTime = opts?.cappedLogoutTime ?? new Date(opts?.nowMs ?? Date.now());
-  const rawTotal = workedMs(session, logoutTime.getTime());
-  const totalWorkTime =
-    typeof opts?.cappedTotalWorkTimeMs === "number" && Number.isFinite(opts.cappedTotalWorkTimeMs)
-      ? Math.max(0, opts.cappedTotalWorkTimeMs)
-      : session.allowedShiftMs
-        ? Math.min(rawTotal, Math.max(session.priorMs, session.allowedShiftMs))
-        : rawTotal;
+  const sessionRef = doc(db, "workSessions", session.id);
 
-  const updatePayload: Record<string, unknown> = {
-    logoutTime,
-    endTime: logoutTime,
-    isActive: false,
-    presenceStatus: "offline",
-    bankedWorkTime: totalWorkTime,
-    totalWorkTime,
-    segmentStartAt: null,
-    completedAt: serverTimestamp(),
-    lastUpdated: serverTimestamp(),
-  };
+  const txOutcome = await Promise.race([
+    runTransaction(db, async (tx): Promise<EndWorkSessionResult> => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists()) {
+        return {
+          didTransition: false,
+          state: {
+            ...session,
+            isActive: false,
+            presenceStatus: "offline",
+          },
+        };
+      }
 
-  if (opts?.autoClockOut) {
-    updatePayload.autoClockedOut = true;
-    updatePayload.autoClockOutReason = opts.reason ?? "shift_limit_reached";
-    updatePayload.autoClockedOutAt = serverTimestamp();
-    if (opts.markAutoClockOutNotified) {
-      updatePayload.autoClockOutNotifiedAt = serverTimestamp();
-    }
-  }
+      const data = snap.data();
+      if (data.isActive !== true) {
+        const closedWorkMs = extractDocClosedWorkMs(data);
+        const closedLogout = toDateSafe(data.logoutTime) ?? toDateSafe(data.endTime) ?? logoutTime;
+        return {
+          didTransition: false,
+          state: {
+            ...session,
+            priorMs: closedWorkMs,
+            segmentStart: closedLogout,
+            isActive: false,
+            presenceStatus: "offline",
+            autoClockedOut: Boolean(data.autoClockedOut),
+            autoClockOutReason:
+              data.autoClockOutReason === "shift_limit_reached" ||
+              data.autoClockOutReason === "past_day_unclosed"
+                ? data.autoClockOutReason
+                : session.autoClockOutReason ?? null,
+            autoClockOutNotifiedAtMs: toFiniteMs(data.autoClockOutNotifiedAt),
+          },
+        };
+      }
 
-  await Promise.race([
-    updateDoc(doc(db, "workSessions", session.id), updatePayload),
+      const freshStart =
+        toDateSafe(data.startTime) ?? toDateSafe(data.loginTime) ?? session.startTime;
+      const freshSegStart = toDateSafe(data.segmentStartAt) ?? session.segmentStart;
+      const freshPriorMs =
+        typeof data.bankedWorkTime === "number" && Number.isFinite(data.bankedWorkTime)
+          ? Math.max(0, data.bankedWorkTime)
+          : session.priorMs;
+      const rawTotal = freshPriorMs + Math.max(0, logoutTime.getTime() - freshSegStart.getTime());
+      const capMs =
+        opts?.maxTotalWorkTimeMs ??
+        computeAllowedShiftMs(
+          typeof data.standardHours === "number" && data.standardHours > 0
+            ? data.standardHours
+            : session.standardHours ?? 8,
+          0,
+        );
+      const totalWorkTime =
+        typeof opts?.cappedTotalWorkTimeMs === "number" && Number.isFinite(opts.cappedTotalWorkTimeMs)
+          ? Math.max(0, opts.cappedTotalWorkTimeMs)
+          : Math.min(rawTotal, capMs);
+
+      const updatePayload: Record<string, unknown> = {
+        logoutTime,
+        endTime: logoutTime,
+        isActive: false,
+        presenceStatus: "offline",
+        bankedWorkTime: totalWorkTime,
+        totalWorkTime,
+        segmentStartAt: null,
+        completedAt: serverTimestamp(),
+        lastUpdated: serverTimestamp(),
+      };
+
+      if (opts?.autoClockOut) {
+        updatePayload.autoClockedOut = true;
+        updatePayload.autoClockOutReason = opts.reason ?? "shift_limit_reached";
+        updatePayload.autoClockedOutAt = serverTimestamp();
+        if (opts.markAutoClockOutNotified) {
+          updatePayload.autoClockOutNotifiedAt = serverTimestamp();
+        }
+      }
+
+      tx.update(sessionRef, updatePayload);
+
+      return {
+        didTransition: true,
+        state: {
+          ...session,
+          startTime: freshStart,
+          priorMs: totalWorkTime,
+          segmentStart: logoutTime,
+          isActive: false,
+          presenceStatus: "offline",
+          autoClockedOut: Boolean(opts?.autoClockOut),
+          autoClockOutReason: opts?.autoClockOut
+            ? (opts.reason ?? "shift_limit_reached")
+            : session.autoClockOutReason ?? null,
+          autoClockOutNotifiedAtMs: opts?.markAutoClockOutNotified
+            ? Date.now()
+            : session.autoClockOutNotifiedAtMs,
+        },
+      };
+    }),
     new Promise<never>((_, reject) =>
       setTimeout(() => reject(new Error("Clock-out write timed out")), 15_000),
     ),
   ]);
 
-  if (session.workerId) {
+  if (txOutcome.didTransition && session.workerId) {
     updateDoc(doc(db, "workers", session.workerId), {
       isOnline: false,
       presenceStatus: "offline",
       lastLogout: logoutTime,
     }).catch(() => {});
+
+    // Emit ONE truthful, deduped admin notification on manual clock-out
+    if (!opts?.autoClockOut) {
+      const wName = session.workerName || "Team Member";
+      const totalMins = Math.round(txOutcome.state.priorMs / 60_000);
+      const hrs = Math.floor(totalMins / 60);
+      const mins = totalMins % 60;
+      const outTimeStr = formatCairoTime(logoutTime);
+      import("./adminNotifications")
+        .then(({ notifyAdmins }) =>
+          notifyAdmins(db, {
+            targetRoles: ["super_admin", "ops_admin", "hr_admin"],
+            category: "hr",
+            eventType: "worker_clock_out",
+            title: `🔴 تسجيل انصراف: ${wName}`,
+            body: `${wName} أنهى الشيفت الساعة ${outTimeStr} — إجمالي ساعات اليوم: ${hrs}h ${mins}m.`,
+            href: "/admin/work-sessions",
+            actorUid: session.workerId,
+            actorName: wName,
+            entityId: session.id,
+            dedupeDocId: `shift_clockout_${session.id}`,
+          }),
+        )
+        .catch(() => {});
+    }
+  }
+
+  return txOutcome;
+}
+
+export type PresenceCheckInEligibility =
+  | { eligible: true; prevAnchorMs: number; dedupeDocId: string }
+  | {
+      eligible: false;
+      reason: "inactive_or_invalid" | "not_due_or_already_confirmed";
+      prevAnchorMs?: number;
+    };
+
+export type ConfirmPresenceCheckInResult = {
+  confirmed: boolean;
+  reason?: "inactive_or_invalid" | "not_due_or_already_confirmed";
+  latestCheckInMs?: number;
+};
+
+/**
+ * Pure transactional guard for 2-hour active-presence check-ins.
+ * Verifies the session is an active regular shift with a valid clock-in AND that either
+ * the worker is `idle` or the 2-hour due window (`>= CHECKIN_TRIGGER_MS` since the
+ * authoritative previous check-in anchor) has been reached.
+ *
+ * Keying `dedupeDocId` on the confirmed cycle anchor (`shift_checkin_${sessionId}_${prevAnchorMs}`)
+ * ensures two tabs or double-taps confirming the same cycle can NEVER emit duplicate
+ * `worker_presence_checkin` admin notifications or Web Pushes.
+ */
+export function evaluatePresenceCheckInEligibility(
+  sessionId: string,
+  snapData: DocumentData | null | undefined,
+  confirmedMs: number,
+): PresenceCheckInEligibility {
+  if (!snapData) {
+    return { eligible: false, reason: "inactive_or_invalid" };
+  }
+  const startDate = toDateSafe(snapData.startTime) ?? toDateSafe(snapData.loginTime);
+  if (
+    snapData.isActive !== true ||
+    !isRegularClockInDoc(sessionId, snapData) ||
+    !startDate
+  ) {
+    return { eligible: false, reason: "inactive_or_invalid" };
+  }
+
+  const segStart = toDateSafe(snapData.segmentStartAt) ?? startDate;
+  const prevAnchorMs =
+    toFiniteMs(snapData.lastActiveCheckAtMs) ??
+    toFiniteMs(snapData.lastActiveCheckAt) ??
+    segStart.getTime();
+
+  if (snapData.presenceStatus !== "idle" && confirmedMs - prevAnchorMs < CHECKIN_TRIGGER_MS) {
+    return {
+      eligible: false,
+      reason: "not_due_or_already_confirmed",
+      prevAnchorMs,
+    };
   }
 
   return {
-    ...session,
-    priorMs: totalWorkTime,
-    segmentStart: logoutTime,
-    isActive: false,
-    presenceStatus: "offline",
-    autoClockedOut: Boolean(opts?.autoClockOut),
-    autoClockOutReason: opts?.autoClockOut ? (opts.reason ?? "shift_limit_reached") : session.autoClockOutReason ?? null,
-    autoClockOutNotifiedAtMs: opts?.markAutoClockOutNotified
-      ? Date.now()
-      : session.autoClockOutNotifiedAtMs,
+    eligible: true,
+    prevAnchorMs,
+    dedupeDocId: `shift_checkin_${sessionId}_${prevAnchorMs}`,
   };
 }
 
 /**
  * Worker confirms active presence during 2h check-in prompt.
- * Writes BOTH `lastActiveCheckAt: serverTimestamp()` AND numeric `lastActiveCheckAtMs`
- * so Firestore local-echo snapshots never lose the check-in timestamp.
+ * Transactionally verifies:
+ * 1. `workSessions/{sessionId}` is an active regular shift with a valid clock-in timestamp.
+ * 2. Either `presenceStatus === "idle"` or `confirmedMs - prevAnchorMs >= CHECKIN_TRIGGER_MS`
+ *    so early clicks, double-taps, and concurrent multi-tab confirms CANNOT commit twice
+ *    or spam duplicate `worker_presence_checkin` admin notifications.
+ * 3. Deduplicates admin notification on the confirmed cycle anchor (`shift_checkin_${sessionId}_${prevAnchorMs}`).
  */
 export async function confirmPresenceCheckIn(
   db: Firestore,
@@ -1027,7 +1266,7 @@ export async function confirmPresenceCheckIn(
     workerName?: string;
     confirmedAtMs?: number;
   },
-): Promise<void> {
+): Promise<ConfirmPresenceCheckInResult> {
   const confirmedMs = data.confirmedAtMs ?? Date.now();
   const now = new Date(confirmedMs);
   const checkInRecord = {
@@ -1039,16 +1278,56 @@ export async function confirmPresenceCheckIn(
   };
 
   const sessionRef = doc(db, "workSessions", sessionId);
-  await updateDoc(sessionRef, {
-    presenceStatus: "active",
-    lastActiveCheckAt: serverTimestamp(),
-    lastActiveCheckAtMs: confirmedMs,
-    missedCheckInAt: null,
-    currentTaskTitle: data.taskTitle || "Active & Available",
-    currentTaskNote: data.note || null,
-    checkIns: arrayUnion(checkInRecord),
-    lastUpdated: serverTimestamp(),
-  });
+  const txRes = await runTransaction(
+    db,
+    async (
+      tx,
+    ): Promise<
+      | { confirmed: true; dedupeDocId: string; latestCheckInMs: number }
+      | {
+          confirmed: false;
+          reason: "inactive_or_invalid" | "not_due_or_already_confirmed";
+          latestCheckInMs?: number;
+        }
+    > => {
+      const snap = await tx.get(sessionRef);
+      const elig = evaluatePresenceCheckInEligibility(
+        sessionId,
+        snap.exists() ? snap.data() : null,
+        confirmedMs,
+      );
+      if (!elig.eligible) {
+        return {
+          confirmed: false,
+          reason: elig.reason,
+          latestCheckInMs: elig.prevAnchorMs,
+        };
+      }
+      tx.update(sessionRef, {
+        presenceStatus: "active",
+        lastActiveCheckAt: serverTimestamp(),
+        lastActiveCheckAtMs: confirmedMs,
+        missedCheckInAt: null,
+        currentTaskTitle: data.taskTitle || "Active & Available",
+        currentTaskNote: data.note || null,
+        checkIns: arrayUnion(checkInRecord),
+        lastUpdated: serverTimestamp(),
+      });
+      return {
+        confirmed: true,
+        dedupeDocId: elig.dedupeDocId,
+        latestCheckInMs: confirmedMs,
+      };
+    },
+  );
+
+  if (!txRes.confirmed) {
+    return {
+      confirmed: false,
+      reason: txRes.reason,
+      latestCheckInMs: txRes.latestCheckInMs,
+    };
+  }
 
   if (workerId) {
     const workerRef = doc(db, "workers", workerId);
@@ -1066,7 +1345,7 @@ export async function confirmPresenceCheckIn(
     import("./adminNotifications")
       .then(({ notifyAdmins }) =>
         notifyAdmins(db, {
-          targetRoles: ["super_admin", "account_manager", "ops_admin", "hr_admin"],
+          targetRoles: ["super_admin", "ops_admin", "hr_admin"],
           category: "hr",
           eventType: "worker_presence_checkin",
           title: `✅ تأكيد الحضور الدوري (٢ ساعة): ${wName}`,
@@ -1074,16 +1353,22 @@ export async function confirmPresenceCheckIn(
           href: "/admin/work-sessions",
           actorUid: workerId,
           actorName: wName,
+          entityId: sessionId,
           taskId: data.taskId,
+          dedupeDocId: txRes.dedupeDocId,
         }),
       )
       .catch(() => {});
   }
+
+  return { confirmed: true, latestCheckInMs: txRes.latestCheckInMs };
 }
 
 /**
- * Marks session as idle if worker failed to respond within the 10-minute countdown window
- * (strictly ONLY during an active shift before shift end).
+ * Transactionally marks an active shift as idle if the worker failed to respond within
+ * the 10-minute countdown window (strictly ONLY when `isActive === true`, not already idle,
+ * and not already notified for `lastCheckInMs`).
+ * Returns `true` only when this call performed the transition.
  */
 export async function markSessionIdle(
   db: Firestore,
@@ -1091,14 +1376,36 @@ export async function markSessionIdle(
   workerId: string,
   workerName?: string,
   lastCheckInMs?: number,
-): Promise<void> {
+): Promise<boolean> {
   const sessionRef = doc(db, "workSessions", sessionId);
-  await updateDoc(sessionRef, {
-    presenceStatus: "idle",
-    missedCheckInAt: serverTimestamp(),
-    ...(typeof lastCheckInMs === "number" ? { idleNotifiedForAtMs: lastCheckInMs } : {}),
-    lastUpdated: serverTimestamp(),
+  const didTransition = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(sessionRef);
+    if (!snap.exists()) return false;
+    const data = snap.data();
+    if (
+      data.isActive !== true ||
+      !isRegularClockInDoc(sessionId, data) ||
+      !(toDateSafe(data.startTime) ?? toDateSafe(data.loginTime))
+    ) {
+      return false;
+    }
+    if (data.presenceStatus === "idle") return false;
+    if (
+      typeof lastCheckInMs === "number" &&
+      toFiniteMs(data.idleNotifiedForAtMs) === lastCheckInMs
+    ) {
+      return false;
+    }
+    tx.update(sessionRef, {
+      presenceStatus: "idle",
+      missedCheckInAt: serverTimestamp(),
+      ...(typeof lastCheckInMs === "number" ? { idleNotifiedForAtMs: lastCheckInMs } : {}),
+      lastUpdated: serverTimestamp(),
+    });
+    return true;
   });
+
+  if (!didTransition) return false;
 
   if (workerId) {
     const workerRef = doc(db, "workers", workerId);
@@ -1108,10 +1415,11 @@ export async function markSessionIdle(
     }).catch(() => {});
 
     const labelName = workerName || workerId;
+    const markerMs = typeof lastCheckInMs === "number" ? lastCheckInMs : Date.now();
     import("./adminNotifications")
       .then(({ notifyAdmins }) =>
         notifyAdmins(db, {
-          targetRoles: ["super_admin", "account_manager", "ops_admin", "hr_admin"],
+          targetRoles: ["super_admin", "ops_admin", "hr_admin"],
           category: "hr",
           eventType: "missed_checkin",
           title: `⚠️ عدم استجابة للشيك إن الدوري: ${labelName}`,
@@ -1119,9 +1427,13 @@ export async function markSessionIdle(
           href: "/admin/work-sessions",
           actorUid: workerId,
           actorName: labelName,
+          entityId: sessionId,
+          dedupeDocId: `shift_missed_checkin_${sessionId}_${markerMs}`,
           urgent: true,
         }),
       )
       .catch(() => {});
   }
+
+  return true;
 }

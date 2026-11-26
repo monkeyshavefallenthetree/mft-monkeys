@@ -17,7 +17,6 @@ import {
 export type SmartClockOutChoice =
   | "permission"
   | "excuse"
-  | "break"
   | "deduct"
   | "normal"
   | "stay";
@@ -25,11 +24,10 @@ export type SmartClockOutChoice =
 /**
  * HR-POL-2026 smart clock-out alert:
  * Shows remaining shift time AND any unresolved lateness from today's clock-in,
- * giving the worker clear choices:
+ * giving the worker clear choices (one shift per day — clocking out ends today's shift):
  *   1. Submit Exception / Excuse to HR (طلب استثناء / عذر)
  *   2. Accept Lateness / Early-Leave Deduction (خصم على التأخير / عدم استكمال الساعات)
  *   3. Request Monthly Permission (طلب إذن من الرصيد الشهري — بانتظار موافقة الأدمن)
- *   4. Break — Return Later (استراحة — سأعود لاحقًا)
  */
 export default function SmartClockOutModal({
   requiredEnd,
@@ -37,6 +35,7 @@ export default function SmartClockOutModal({
   workedSoFarMs,
   lateCovered,
   dailyUsedMinutes = 0,
+  nowOffsetMs = 0,
   usage,
   cfg,
   hourlyRate,
@@ -49,6 +48,7 @@ export default function SmartClockOutModal({
   workedSoFarMs?: number;
   lateCovered?: boolean;
   dailyUsedMinutes?: number;
+  nowOffsetMs?: number;
   usage: CycleUsage;
   cfg: Policy2026Config;
   hourlyRate: number;
@@ -56,11 +56,12 @@ export default function SmartClockOutModal({
   busy?: boolean;
   onChoose: (choice: SmartClockOutChoice, ev: EarlyLeaveEvaluation) => void;
 }) {
-  const [now, setNow] = useState(() => new Date());
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
+    const id = window.setInterval(() => setNowTickMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+  const now = new Date(nowTickMs + nowOffsetMs);
 
   const rawEv = evaluateEarlyLeave(now, requiredEnd, usage, cfg);
   const stdMins = cfg.standardHours * 60;
@@ -285,28 +286,9 @@ export default function SmartClockOutModal({
                 </span>
               </button>
 
-              {/* Option 4: Break - return later */}
-              {ev.isEarly && (
-                <button
-                  type="button"
-                  id="worker-smart-out-break"
-                  disabled={busy}
-                  onClick={() => onChoose("break", ev)}
-                  className="flex w-full items-center gap-3 rounded-2xl border border-zinc-200 p-3 text-right transition hover:-translate-y-0.5 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 cursor-pointer"
-                >
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300">
-                    ☕
-                  </span>
-                  <span className="flex-1">
-                    <b className="block text-xs text-zinc-900 dark:text-white">
-                      {mode === "logout" ? "استراحة — سأعود لاحقًا" : "استراحة مؤقتة — سأعود لاستكمال الشيفت"}
-                    </b>
-                    <span className="text-[11px] text-zinc-500">
-                      إيقاف مؤقت بدون إنهاء اليوم. عند العودة تستكمل ساعاتك.
-                    </span>
-                  </span>
-                </button>
-              )}
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-center text-[11px] font-medium text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-300">
+                ⚠️ تسجيل الانصراف ينهي شيفت اليوم بالكامل (يُسمح بتسجيل حضور واحد فقط في اليوم).
+              </div>
             </>
           ) : (
             <>
@@ -316,6 +298,9 @@ export default function SmartClockOutModal({
               >
                 انتهى الشيفت الرسمي — يمكنك تسجيل الانصراف بدون أي خصم.
               </h3>
+              <p className="text-center text-[11px] text-zinc-500">
+                يُسمح بتسجيل حضور واحد فقط في اليوم — بعد الانصراف لن يمكنك إعادة فتح شيفت اليوم.
+              </p>
               <button
                 type="button"
                 id="worker-smart-out-normal"

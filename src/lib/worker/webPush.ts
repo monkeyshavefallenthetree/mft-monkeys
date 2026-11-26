@@ -660,7 +660,14 @@ export async function sendWebPushToAdmins(
       | "account_manager"
       | "hr_admin"
       | undefined;
-    if (role && !opts.roles.includes(role)) return;
+    const normalizedRole = role === "account_manager" ? "ops_admin" : role;
+    if (
+      normalizedRole &&
+      !opts.roles.includes(normalizedRole) &&
+      !(role && opts.roles.includes(role))
+    ) {
+      return;
+    }
 
     if (Array.isArray(data.subscriptions)) {
       for (const s of data.subscriptions) {

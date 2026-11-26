@@ -16,7 +16,7 @@ import {
   type GeofenceCheckResult,
   type HrSettings,
 } from "@/lib/worker/hrShared";
-import { localYmd } from "@/lib/worker/format";
+import { cairoYmd } from "@/lib/worker/cairoTime";
 import { toast } from "@/lib/worker/feedback";
 
 interface Props {
@@ -30,6 +30,7 @@ interface Props {
   gpsError: string | null;
   workerCoords: { lat: number; lng: number } | null;
   todayMissionRequests: ExceptionRow[];
+  todayCairoYmd?: string;
   busy?: boolean;
   onRetryGpsAndStartShift: (opts?: {
     pinJustVerified?: boolean;
@@ -56,6 +57,7 @@ export default function OutsideLocationMissionModal({
   workerEmail,
   hrSettings,
   todayMissionRequests,
+  todayCairoYmd,
   busy = false,
   onRetryGpsAndStartShift,
   onClose,
@@ -74,7 +76,6 @@ export default function OutsideLocationMissionModal({
 
   const onRetryRef = useRef(onRetryGpsAndStartShift);
   onRetryRef.current = onRetryGpsAndStartShift;
-  const autoTriggeredRef = useRef(false);
 
   // External mission state
   const [missionHours, setMissionHours] = useState<number>(4);
@@ -94,11 +95,9 @@ export default function OutsideLocationMissionModal({
       }
     : hrSettings;
 
+  // Detect live IP & settings when opened, but NEVER silently auto-clock-in without explicit user click.
   useEffect(() => {
-    if (!open) {
-      autoTriggeredRef.current = false;
-      return;
-    }
+    if (!open) return;
     let mounted = true;
     const info = detectConnectionInfo();
     setConnInfo(info);
@@ -112,12 +111,6 @@ export default function OutsideLocationMissionModal({
         if (!mounted) return;
         if (ips.length > 0) setDetectedIps(ips);
         setLiveSettings(fresh);
-        const matched = matchOfficeNetworkIp(ips, fresh);
-        if (matched) {
-          autoTriggeredRef.current = true;
-          toast.success(`🌐 تم التأكد من اتصالك بشبكة الشركة (${matched.name}) ✓`);
-          onRetryRef.current({ wifiJustVerified: true });
-        }
       })
       .finally(() => {
         if (mounted) setCheckingIp(false);
@@ -128,13 +121,6 @@ export default function OutsideLocationMissionModal({
   }, [open, db]);
 
   const matchedOfficeNet = matchOfficeNetworkIp(detectedIps, effectiveSettings);
-
-  useEffect(() => {
-    if (!open || !matchedOfficeNet || autoTriggeredRef.current) return;
-    autoTriggeredRef.current = true;
-    toast.success(`🌐 تم التأكد من اتصالك بشبكة الشركة (${matchedOfficeNet.name}) ✓`);
-    onRetryRef.current({ wifiJustVerified: true });
-  }, [open, matchedOfficeNet]);
 
   if (!open) return null;
 
@@ -203,7 +189,7 @@ export default function OutsideLocationMissionModal({
       });
       return;
     }
-    const today = localYmd();
+    const today = todayCairoYmd || cairoYmd();
     if (!verifyOfficePinInput(trimmedInput, effectiveSettings, today)) {
       toast.error("كود حضور المكتب غير صحيح — تأكد من الكود المكون من 4 أرقام الظاهر في لوحة الـ HR لليوم.");
       return;
@@ -270,7 +256,7 @@ export default function OutsideLocationMissionModal({
 
     setSubmitting(true);
     try {
-      const today = localYmd();
+      const today = todayCairoYmd || cairoYmd();
 
       await submitException(db, {
         workerId: uid,

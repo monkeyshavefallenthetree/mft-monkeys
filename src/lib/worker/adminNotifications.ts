@@ -1,7 +1,16 @@
-import { addDoc, collection, serverTimestamp, type Firestore } from "firebase/firestore";
+import {
+  addDoc,
+  collection,
+  doc,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  type Firestore,
+} from "firebase/firestore";
 import { sendWebPushToAdmins } from "./webPush";
 
 export type AdminTargetRole = "super_admin" | "ops_admin" | "account_manager" | "hr_admin";
+type CanonicalAdminRole = "super_admin" | "ops_admin" | "hr_admin";
 
 export type AdminNotificationCategory = "chat" | "project" | "task" | "tasks" | "client" | "hr";
 
@@ -18,15 +27,40 @@ export interface NotifyAdminsInput {
   projectId?: string;
   taskId?: string;
   urgent?: boolean;
+  /**
+   * Optional deterministic document ID in `adminNotifications/{dedupeDocId}` for
+   * transactional at-most-once event delivery (e.g. `shift_clockin_${sessionId}`).
+   * If a document with this ID already exists, BOTH Firestore creation AND Web Push
+   * dispatch are skipped so multiple tabs/devices/cron never duplicate alerts.
+   */
+  dedupeDocId?: string;
+}
+
+function normalizeAdminRoles(inputRoles: AdminTargetRole[]): CanonicalAdminRole[] {
+  const mapped: CanonicalAdminRole[] = ["super_admin"];
+  for (const r of inputRoles) {
+    if (r === "account_manager") mapped.push("ops_admin");
+    else mapped.push(r);
+  }
+  return Array.from(new Set<CanonicalAdminRole>(mapped));
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? String((err as { code?: unknown }).code || "") : "";
+  const msg = "message" in err ? String((err as { message?: unknown }).message || "") : "";
+  return code.includes("permission-denied") || msg.toLowerCase().includes("missing or insufficient permissions");
 }
 
 /**
- * Records a real-time notification document in `adminNotifications` (with automatic
- * fallback to `alerts` so it works under all deployed Firestore rule versions)
- * AND dispatches background Web Push notifications to subscribed admin devices.
+ * Records a real-time notification document in `adminNotifications` (with
+ * deterministic transactional deduplication when `dedupeDocId` is supplied,
+ * and automatic fallback to `alerts` for non-deduped events under legacy rules)
+ * AND dispatches background Web Push notifications to subscribed admin devices
+ * with a deterministic collapse `tag` (`mft-ev-<docId>`).
  */
 export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Promise<void> {
-  const roles = Array.from(new Set<AdminTargetRole>(["super_admin", ...input.targetRoles]));
+  const roles = normalizeAdminRoles(input.targetRoles);
 
   const payload = {
     targetRoles: roles,
@@ -44,19 +78,56 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
     createdAt: serverTimestamp(),
   };
 
-  try {
-    await addDoc(collection(db, "adminNotifications"), payload);
-  } catch {
+  let createdId: string | null = null;
+
+  if (input.dedupeDocId) {
+    const safeId = input.dedupeDocId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 140);
+    const dedupeRef = doc(db, "adminNotifications", safeId);
     try {
-      await addDoc(collection(db, "alerts"), {
-        ...payload,
-        type: "schedule",
-        isRead: false,
-        hasPenalty: false,
-        adminNotif: true,
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(dedupeRef);
+        if (snap.exists()) return false;
+        tx.set(dedupeRef, payload);
+        return true;
       });
-    } catch (err2) {
-      console.warn("[AdminNotifications] Could not create adminNotification doc:", err2);
+      if (!created) {
+        // Already notified by another tab, device, or server reconciliation cron.
+        return;
+      }
+      createdId = safeId;
+    } catch (txErr) {
+      if (isPermissionDeniedError(txErr)) {
+        // Fallback when rules allow worker `create` on `adminNotifications/{id}`
+        // (and disallow `update` / `get`): `setDoc` creates only if absent and rejects
+        // with `permission-denied` if the deterministic doc already exists.
+        try {
+          await setDoc(dedupeRef, payload);
+          createdId = safeId;
+        } catch {
+          return;
+        }
+      } else {
+        console.warn("[AdminNotifications] Deterministic notification tx failed:", txErr);
+        return;
+      }
+    }
+  } else {
+    try {
+      const ref = await addDoc(collection(db, "adminNotifications"), payload);
+      createdId = ref.id;
+    } catch {
+      try {
+        const fallbackRef = await addDoc(collection(db, "alerts"), {
+          ...payload,
+          type: "schedule",
+          isRead: false,
+          hasPenalty: false,
+          adminNotif: true,
+        });
+        createdId = fallbackRef.id;
+      } catch (err2) {
+        console.warn("[AdminNotifications] Could not create adminNotification doc:", err2);
+      }
     }
   }
 
@@ -67,6 +138,8 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
       body: input.body,
       url: input.href,
       taskId: input.taskId,
+      tag: createdId ? `mft-ev-${createdId}` : undefined,
+      dedupe: Boolean(createdId),
       urgent: input.urgent,
     });
   } catch (err) {

@@ -128,6 +128,11 @@ export default function LoginForm() {
         return;
       }
 
+      if (workerData.status !== "approved") {
+        await signOut(fb.auth);
+        throw new Error("Your account is not active or approved yet. Please contact HR.");
+      }
+
       // Reset any previous session storage state so user can choose their shift mode
       try {
         sessionStorage.removeItem("workerLoginTime");
@@ -151,7 +156,11 @@ export default function LoginForm() {
     } catch (err: unknown) {
       const code = err && typeof err === "object" && "code" in err ? String((err as { code: string }).code) : "";
       const message = err instanceof Error ? err.message : "Login failed.";
-      if (message.includes("Worker account") || message.includes("rejected")) {
+      if (
+        message.includes("Worker account") ||
+        message.includes("rejected") ||
+        message.includes("not active")
+      ) {
         setError(message);
       } else {
         setError(mapAuthError(code, message));

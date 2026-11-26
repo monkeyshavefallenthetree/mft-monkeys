@@ -2,8 +2,7 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { createUserWithEmailAndPassword } from "firebase/auth";
+import { createUserWithEmailAndPassword, signOut } from "firebase/auth";
 import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import { getFirebase, isFirebaseConfigured } from "@/lib/firebase";
 import { mapAuthError } from "@/lib/auth-errors";
@@ -33,11 +32,11 @@ function passwordStrength(password: string): { score: number; ok: boolean; label
 }
 
 export default function RegisterForm() {
-  const router = useRouter();
   const [step, setStep] = useState<Step>(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [submittedEmail, setSubmittedEmail] = useState<string | null>(null);
   const [showPw, setShowPw] = useState(false);
 
   const [firstName, setFirstName] = useState("");
@@ -187,8 +186,9 @@ export default function RegisterForm() {
       sessionStorage.removeItem("workerLoginTime");
       sessionStorage.removeItem("workerShiftMode");
       sessionStorage.removeItem("workerOvertimeMinutes");
-      setSuccess("Registration submitted! Redirecting to your dashboard…");
-      window.setTimeout(() => router.push("/dashboard"), 1200);
+      await signOut(fb.auth).catch(() => {});
+      setSubmittedEmail(email.trim());
+      setSuccess("Registration submitted! Your account is awaiting HR approval before you can sign in.");
     } catch (err: unknown) {
       const code = err && typeof err === "object" && "code" in err ? String((err as { code: string }).code) : "";
       setError(mapAuthError(code, "Registration failed."));
@@ -198,6 +198,44 @@ export default function RegisterForm() {
   }
 
   const steps = ["Personal Info", "Work Profile", "Security"];
+
+  if (submittedEmail) {
+    return (
+      <WorkerAuthShell variant="narrow">
+        <div className="flex flex-col items-center text-center animate-fade-in">
+          <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-amber-100 text-amber-600 dark:bg-amber-950/50 dark:text-amber-400">
+            <svg className="h-7 w-7" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+          </div>
+          <h1 className="text-xl font-bold tracking-tight text-zinc-900 dark:text-white">
+            Registration Submitted
+          </h1>
+          <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">
+            Your account <span className="font-semibold text-zinc-900 dark:text-zinc-100">{submittedEmail}</span> is
+            awaiting HR approval. Once approved by an admin, you can sign in and start your first shift.
+          </p>
+          <ol className="mt-5 w-full space-y-2 text-left text-xs text-zinc-600 dark:text-zinc-400">
+            <li className="flex items-center gap-2">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500 text-[10px] font-bold text-white">✓</span>
+              Registration submitted
+            </li>
+            <li className="flex items-center gap-2">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500 text-[10px] font-bold text-white">2</span>
+              HR / Admin reviews and approves your account
+            </li>
+            <li className="flex items-center gap-2">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-zinc-300 text-[10px] font-bold text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200">3</span>
+              Sign in and start your shift
+            </li>
+          </ol>
+          <Link href="/" className="brutal-btn mt-6 block w-full text-center">
+            Back to Sign In
+          </Link>
+        </div>
+      </WorkerAuthShell>
+    );
+  }
 
   return (
     <WorkerAuthShell

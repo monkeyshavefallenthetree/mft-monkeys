@@ -119,3 +119,13 @@ export function formatCairoTime(d: Date, locale = "en-US"): string {
     minute: "2-digit",
   });
 }
+
+/** Calendar day difference `toYmd - fromYmd` in days (DST-safe UTC noon math). */
+export function cairoDayGap(fromYmd: string, toYmd: string): number {
+  const a = /^(\d{4})-(\d{2})-(\d{2})/.exec(fromYmd || "");
+  const b = /^(\d{4})-(\d{2})-(\d{2})/.exec(toYmd || "");
+  if (!a || !b) return 0;
+  const msA = Date.UTC(Number(a[1]), Number(a[2]) - 1, Number(a[3]), 12, 0, 0);
+  const msB = Date.UTC(Number(b[1]), Number(b[2]) - 1, Number(b[3]), 12, 0, 0);
+  return Math.round((msB - msA) / 86_400_000);
+}

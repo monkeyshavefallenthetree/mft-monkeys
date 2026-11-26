@@ -64,19 +64,27 @@ const {
   cairoEndOfDayMs,
   cairoDayOfWeek,
   cairoOffsetMsAt,
+  cairoDayGap,
 } = await import("../src/lib/worker/cairoTime.ts");
 
 const {
   CHECKIN_CYCLE_MS,
   CHECKIN_TRIGGER_MS,
   DEFAULT_AUTO_CLOCK_OUT_GRACE_MS,
+  MAX_ABSOLUTE_SHIFT_MS,
   computeAllowedShiftMs,
   computeSessionElapsedMs,
   evaluateShiftLifecycle,
   resolveTodayOvertimeMinutes,
+  resolveTodayPendingOvertimeMinutes,
 } = await import("../src/lib/worker/shiftLifecycle.ts");
 
-const { buildRemoteTodaySession, workedMs, resolveSessionStartClock } = await import(
+const {
+  buildRemoteTodaySession,
+  workedMs,
+  resolveSessionStartClock,
+  evaluatePresenceCheckInEligibility,
+} = await import(
   "../src/lib/worker/session.ts"
 );
 
@@ -86,6 +94,7 @@ const {
   validatePermissionRequest,
   chargeableMinutes,
   minutesOfDay,
+  payableOvertimeForDay,
 } = await import("../src/lib/worker/hrPolicy2026.ts");
 
 const {
@@ -385,18 +394,23 @@ await test("computeSessionElapsedMs caps runaway active segments properly", () =
   assert.equal(computeSessionElapsedMs(3 * 3600_000, t(14, 0), false, t(22, 0), cap), 3 * 3600_000);
 });
 
-await test("resolveTodayOvertimeMinutes honors HR-approved OT on reload even if session.overtimeMinutes is 0 and excludes rejected OT", () => {
-  // Reload at 18:10 after HR approved 60m OT, while session doc still had overtimeMinutes=0
-  const otApproved = resolveTodayOvertimeMinutes(
-    DAY,
-    [
-      { type: "overtime", exceptionDate: DAY, status: "approved", lateMinutes: 60 },
-      { type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 120 },
-      { type: "overtime", exceptionDate: "2026-11-24", status: "approved", lateMinutes: 90 },
-    ],
-    0,
-  );
+await test("resolveTodayOvertimeMinutes honors ONLY admin-approved OT (pending=0, rejected=0, never falls back to session)", () => {
+  // Reload at 18:10 after HR approved 60m OT, while pending 90m and rejected 120m also exist
+  const mixedExceptions = [
+    { type: "overtime", exceptionDate: DAY, status: "approved", lateMinutes: 60 },
+    { type: "overtime", exceptionDate: DAY, status: "pending", lateMinutes: 90 },
+    { type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 120 },
+    { type: "overtime", exceptionDate: "2026-11-24", status: "approved", lateMinutes: 45 },
+  ];
+  const otApproved = resolveTodayOvertimeMinutes(DAY, mixedExceptions);
   assert.equal(otApproved, 60);
+  assert.equal(resolveTodayPendingOvertimeMinutes(DAY, mixedExceptions), 90);
+
+  // Pending-only OT MUST resolve to 0 (no extension until admin approves!)
+  const otPendingOnly = resolveTodayOvertimeMinutes(DAY, [
+    { type: "overtime", exceptionDate: DAY, status: "pending", lateMinutes: 120 },
+  ]);
+  assert.equal(otPendingOnly, 0);
 
   const evAt1810 = evaluateShiftLifecycle(
     {
@@ -413,13 +427,31 @@ await test("resolveTodayOvertimeMinutes honors HR-approved OT on reload even if 
   assert.equal(evAt1810.action, "ok");
   assert.equal(evAt1810.shiftLimitAtMs, t(19, 0));
 
-  // If all today OT requests were rejected, resolved OT is 0 even if session had stale 60
-  const otAllRejected = resolveTodayOvertimeMinutes(
-    DAY,
-    [{ type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 60 }],
-    60,
+  // Unverified session.overtimeMinutes MUST be ignored when opts.overtimeMinutes is omitted
+  const evUnverifiedSessionOt = evaluateShiftLifecycle(
+    {
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(17, 0),
+      overtimeMinutes: 120,
+    },
+    { nowMs: t(18, 10), todayCairoYmd: DAY, standardHours: 8 },
   );
-  assert.equal(otAllRejected, 0);
+  assert.equal(evUnverifiedSessionOt.action, "auto_clock_out");
+  assert.equal(evUnverifiedSessionOt.overtimeMinutes, 0);
+  assert.equal(evUnverifiedSessionOt.cappedTotalWorkTimeMs, 8 * 3600_000);
+
+  // If all today OT requests were rejected or revoked (empty), resolved OT is 0
+  assert.equal(
+    resolveTodayOvertimeMinutes(DAY, [
+      { type: "overtime", exceptionDate: DAY, status: "rejected", lateMinutes: 60 },
+    ]),
+    0,
+  );
+  assert.equal(resolveTodayOvertimeMinutes(DAY, []), 0);
 });
 
 /* ─────────────────── [3] Session Consolidation & Local-Echo Protection ─────────────────── */
@@ -469,6 +501,7 @@ await test("buildRemoteTodaySession preserves lastActiveCheckAtMs when serverTim
   );
   assert.ok(remote);
   assert.equal(remote.lastCheckInMs, t(12, 0));
+  assert.equal(remote.state.lastActiveCheckAtMs, t(12, 0));
   assert.equal(remote.state.overtimeMinutes, 60);
 });
 
@@ -823,6 +856,255 @@ await test("/api/server-time GET returns authoritative nowMs, cairoYmd & no-stor
   const json = (await res.json()) as { nowMs: number; cairoYmd: string };
   assert.ok(Math.abs(json.nowMs - Date.now()) < 5000);
   assert.match(json.cairoYmd, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+/* ─────── [6] Round-2 Regressions (1 Shift/Day, Approved-Only OT, Truthful Alerts & Parity) ─────── */
+console.log("\n[6] Round-2 Regressions (1 Shift/Day, Approved-Only OT, Truthful Alerts & Parity)");
+
+await test("evaluateShiftLifecycle rejects ghost/missing-startTime and external mission sessions with zero push flags", () => {
+  const ghost = evaluateShiftLifecycle(
+    {
+      id: "worker1_2026-11-25",
+      date: DAY,
+      isActive: true,
+      startTimeMs: null,
+      segmentStartMs: null,
+      priorMs: 0,
+    },
+    { nowMs: t(14, 0), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(ghost.action, "inactive");
+  assert.equal(ghost.shouldSendAutoClockOutPush, false);
+  assert.equal(ghost.shouldSendCheckInPush, false);
+  assert.equal(ghost.shouldMarkIdle, false);
+
+  const missionFlag = evaluateShiftLifecycle(
+    {
+      id: "worker1_2026-11-25",
+      isExternalMission: true,
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+    },
+    { nowMs: t(20, 0), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(missionFlag.action, "inactive");
+  assert.equal(missionFlag.shouldSendAutoClockOutPush, false);
+
+  const missionId = evaluateShiftLifecycle(
+    {
+      id: "mission_exc123",
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(10, 0),
+      segmentStartMs: t(10, 0),
+      priorMs: 0,
+    },
+    { nowMs: t(20, 0), todayCairoYmd: DAY, standardHours: 8 },
+  );
+  assert.equal(missionId.action, "inactive");
+  assert.equal(missionId.shouldSendAutoClockOutPush, false);
+});
+
+await test("MAX_ABSOLUTE_SHIFT_MS (16h) and closed-session workedMs cap prevent unapproved OT inflation", () => {
+  assert.equal(MAX_ABSOLUTE_SHIFT_MS, 16 * 3600_000);
+  assert.equal(computeAllowedShiftMs(8, 12 * 60), MAX_ABSOLUTE_SHIFT_MS);
+  assert.equal(computeAllowedShiftMs(24, 0), MAX_ABSOLUTE_SHIFT_MS);
+
+  // Closed session with unapproved 10h stored MUST cap to 8h when approved cap is 8h
+  const unapprovedClosed = {
+    id: `w1_${DAY}`,
+    date: DAY,
+    startTime: new Date(t(10, 0)),
+    segmentStart: new Date(t(20, 0)),
+    priorMs: 10 * 3600_000,
+    isActive: false,
+  };
+  assert.equal(workedMs(unapprovedClosed, t(21, 0), computeAllowedShiftMs(8, 0)), 8 * 3600_000);
+  assert.equal(workedMs(unapprovedClosed, t(21, 0), computeAllowedShiftMs(8, 60)), 9 * 3600_000);
+  assert.equal(computeSessionElapsedMs(10 * 3600_000, t(20, 0), false, t(21, 0), 8 * 3600_000), 8 * 3600_000);
+});
+
+await test("Early-arrival UI remaining time uses shiftLimitAtMs (09:00 clock-in for 10:00 shift has 1h left at 17:00)", () => {
+  const at1700 = evaluateShiftLifecycle(
+    {
+      id: `w1_${DAY}`,
+      date: DAY,
+      isActive: true,
+      startTimeMs: t(9, 0),
+      segmentStartMs: t(9, 0),
+      priorMs: 0,
+      lastActiveCheckAtMs: t(15, 30),
+    },
+    { nowMs: t(17, 0), todayCairoYmd: DAY, standardHours: 8, policy2026Enabled: true, shiftStartTime: "10:00" },
+  );
+  assert.equal(at1700.action, "ok");
+  assert.equal(at1700.shiftLimitAtMs, t(18, 0));
+  assert.equal(at1700.shiftLimitAtMs - t(17, 0), 3600_000);
+});
+
+await test("cairoDayGap computes exact DST-safe calendar day gaps", () => {
+  assert.equal(cairoDayGap("2026-11-24", "2026-11-25"), 1);
+  assert.equal(cairoDayGap("2026-11-23", "2026-11-25"), 2);
+  assert.equal(cairoDayGap("2026-11-20", "2026-11-25"), 5);
+  // Across Egypt autumn DST fall-back (last Thursday of October 2026)
+  assert.equal(cairoDayGap("2026-10-29", "2026-10-30"), 1);
+  assert.equal(cairoDayGap("2026-10-29", "2026-11-01"), 3);
+});
+
+await test("hrPolicy2026 payableOvertimeForDay clamps regular-day OT by workedMinutes AND stays byte-identical with mft-admin", () => {
+  // Multi-segment day: clocked in 10:00, took 3h break, clocked out 20:00 (only 7h worked -> 0 OT despite wall-clock 20:00!)
+  const resBreak = payableOvertimeForDay({
+    firstClockIn: cairoAtYmdMinutes(DAY, 10 * 60),
+    lastClockOut: cairoAtYmdMinutes(DAY, 20 * 60),
+    workedMinutes: 7 * 60,
+    approvedMinutes: 120,
+    isOffDay: false,
+    hourlyRate: 100,
+  });
+  assert.equal(resBreak.actualMinutes, 0);
+  assert.equal(resBreak.totalMinutes, 0);
+  assert.equal(resBreak.total, 0);
+
+  // Genuine 9.5h worked (10:00-19:30) with 120m approved -> pays 90m (actual worked OT)
+  const resReal = payableOvertimeForDay({
+    firstClockIn: cairoAtYmdMinutes(DAY, 10 * 60),
+    lastClockOut: cairoAtYmdMinutes(DAY, 19 * 60 + 30),
+    workedMinutes: 9 * 60 + 30,
+    approvedMinutes: 120,
+    isOffDay: false,
+    hourlyRate: 100,
+  });
+  assert.equal(resReal.actualMinutes, 90);
+  assert.equal(resReal.totalMinutes, 90);
+  assert.ok(resReal.total > 0);
+
+  // Byte-identity check against sibling mft-admin repo when present
+  const workerPolicyPath = path.join(ROOT, "src", "lib", "worker", "hrPolicy2026.ts");
+  const adminPolicyPath = path.resolve(ROOT, "..", "mft-admin", "src", "lib", "admin", "hrPolicy2026.ts");
+  if (fs.existsSync(adminPolicyPath)) {
+    const workerBytes = fs.readFileSync(workerPolicyPath);
+    const adminBytes = fs.readFileSync(adminPolicyPath);
+    assert.ok(workerBytes.equals(adminBytes), "hrPolicy2026.ts must be byte-identical across mft-monkeys-main and mft-admin");
+  }
+});
+
+await test("W1/W2: confirmPresenceCheckIn eligibility enforces due-window, idle override, multi-tab dedupe & cycle-anchor dedupeDocId", () => {
+  const sid = `worker1_${DAY}`;
+  const t0 = t(10, 0);
+  const tEarly = t(11, 0); // only 60m elapsed (< 1h 50m CHECKIN_TRIGGER_MS)
+  const t1 = t(11, 50); // exact 1h 50m due window
+  const t2 = t1 + 200; // second tab / double-tap 200ms later
+
+  const baseDoc = {
+    isActive: true,
+    isExternalMission: false,
+    startTime: new Date(t0),
+    segmentStartAt: new Date(t0),
+    lastActiveCheckAtMs: t0,
+    presenceStatus: "active",
+  };
+
+  // 1) Too early (active, 60m elapsed) -> rejected cleanly with prevAnchorMs
+  const early = evaluatePresenceCheckInEligibility(sid, baseDoc, tEarly);
+  assert.equal(early.eligible, false);
+  if (!early.eligible) {
+    assert.equal(early.reason, "not_due_or_already_confirmed");
+    assert.equal(early.prevAnchorMs, t0);
+  }
+
+  // 2) Tab 1 at 1h50m (t1) -> eligible with deterministic cycle-anchor dedupeDocId
+  const tab1 = evaluatePresenceCheckInEligibility(sid, baseDoc, t1);
+  assert.equal(tab1.eligible, true);
+  if (tab1.eligible) {
+    assert.equal(tab1.prevAnchorMs, t0);
+    assert.equal(tab1.dedupeDocId, `shift_checkin_${sid}_${t0}`);
+  }
+
+  // 3) Tab 2 retries 200ms later after Tab 1 committed lastActiveCheckAtMs=t1 -> REJECTED!
+  const postTab1Doc = { ...baseDoc, lastActiveCheckAtMs: t1, presenceStatus: "active" };
+  const tab2 = evaluatePresenceCheckInEligibility(sid, postTab1Doc, t2);
+  assert.equal(tab2.eligible, false);
+  if (!tab2.eligible) {
+    assert.equal(tab2.reason, "not_due_or_already_confirmed");
+    assert.equal(tab2.prevAnchorMs, t1);
+  }
+
+  // 4) Idle worker can ALWAYS confirm immediately, keyed on prevAnchorMs; subsequent tab 200ms later is rejected
+  const idleDoc = { ...baseDoc, presenceStatus: "idle" };
+  const idleConfirm = evaluatePresenceCheckInEligibility(sid, idleDoc, tEarly);
+  assert.equal(idleConfirm.eligible, true);
+  if (idleConfirm.eligible) {
+    assert.equal(idleConfirm.dedupeDocId, `shift_checkin_${sid}_${t0}`);
+  }
+  const idleTab2 = evaluatePresenceCheckInEligibility(
+    sid,
+    { ...idleDoc, presenceStatus: "active", lastActiveCheckAtMs: tEarly },
+    tEarly + 200,
+  );
+  assert.equal(idleTab2.eligible, false);
+
+  // 5) Closed, missing-startTime ghost, or mission sessions -> rejected as inactive_or_invalid
+  const closed = evaluatePresenceCheckInEligibility(sid, { ...baseDoc, isActive: false }, t1);
+  assert.equal(closed.eligible, false);
+  if (!closed.eligible) assert.equal(closed.reason, "inactive_or_invalid");
+
+  const ghost = evaluatePresenceCheckInEligibility(
+    sid,
+    { isActive: true, presenceStatus: "idle" },
+    t1,
+  );
+  assert.equal(ghost.eligible, false);
+  if (!ghost.eligible) assert.equal(ghost.reason, "inactive_or_invalid");
+
+  const mission = evaluatePresenceCheckInEligibility(`mission_${DAY}`, baseDoc, t1);
+  assert.equal(mission.eligible, false);
+  if (!mission.eligible) assert.equal(mission.reason, "inactive_or_invalid");
+
+  // 6) W2 static check: attached shift preserves lastActiveCheckAtMs & DashboardApp uses it
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(
+    dashSrc.includes("ws.lastActiveCheckAtMs || ws.segmentStart.getTime()"),
+    "DashboardApp must preserve ws.lastActiveCheckAtMs when attaching to an active shift",
+  );
+});
+
+await test("Static Round-2 security & contract invariants hold across worker source files", () => {
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes('data.status !== "approved"'), "DashboardApp must block ALL non-approved workers");
+  assert.ok(!dashSrc.includes("updateSessionOvertime"), "DashboardApp must never write client overtimeMinutes/allowedShiftMs");
+  assert.ok(!dashSrc.includes("reverseEarlyLeaveOnReturn"), "DashboardApp must not support same-day re-clock-in");
+  assert.ok(!dashSrc.includes("localYmd"), "DashboardApp must use Cairo time (cairoYmd/todayCairoYmd), never localYmd");
+  assert.ok(dashSrc.includes("canConfirmNow"), "DashboardApp must gate manual 2h check-in button to due window or idle");
+  assert.ok(dashSrc.includes("shift_autoclose_"), "DashboardApp must use deterministic shift_autoclose_ dedupeDocId");
+
+  const regSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "RegisterForm.tsx"), "utf8");
+  assert.ok(regSrc.includes("signOut(fb.auth)"), "RegisterForm must sign out pending users");
+  assert.ok(!regSrc.includes('router.push("/dashboard")'), "RegisterForm must NOT redirect pending users to /dashboard");
+
+  const modalSrc = fs.readFileSync(
+    path.join(ROOT, "src", "components", "worker", "OutsideLocationMissionModal.tsx"),
+    "utf8",
+  );
+  assert.ok(!modalSrc.includes("autoTriggeredRef"), "OutsideLocationMissionModal must NOT silently auto-clock-in on open");
+  assert.ok(!modalSrc.includes("localYmd"), "OutsideLocationMissionModal must use cairoYmd");
+
+  const smartSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "SmartClockOutModal.tsx"), "utf8");
+  assert.ok(!smartSrc.includes('"break"'), "SmartClockOutModal must not offer same-day break/re-clock-in choice");
+
+  const sessSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "session.ts"), "utf8");
+  assert.ok(sessSrc.includes('"already_completed_today"'), "session.ts must enforce 1 shift per Cairo day");
+  assert.ok(sessSrc.includes("shift_clockin_"), "session.ts must use deterministic shift_clockin_ dedupeDocId");
+  assert.ok(sessSrc.includes("shift_clockout_"), "session.ts must use deterministic shift_clockout_ dedupeDocId");
+  assert.ok(sessSrc.includes("shift_checkin_"), "session.ts must use deterministic shift_checkin_ dedupeDocId");
+  assert.ok(sessSrc.includes("shift_missed_checkin_"), "session.ts must use deterministic shift_missed_checkin_ dedupeDocId");
+  assert.ok(!sessSrc.includes("export async function updateSessionOvertime"), "session.ts must not expose client updateSessionOvertime");
+
+  const notifSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "adminNotifications.ts"), "utf8");
+  assert.ok(notifSrc.includes("runTransaction"), "adminNotifications.ts must use runTransaction for dedupeDocId");
+  assert.ok(notifSrc.includes("mft-ev-"), "adminNotifications.ts must pass deterministic mft-ev- tag to Web Push");
 });
 
 /* ─────────────────────────── Summary ─────────────────────────── */

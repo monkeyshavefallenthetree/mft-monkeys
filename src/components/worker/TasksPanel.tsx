@@ -38,6 +38,8 @@ type Props = {
   workerName: string;
   workerEmail?: string;
   workerRole?: string;
+  focusTaskId?: string | null;
+  onFocusTaskHandled?: () => void;
   onToast?: (msg: string, kind?: "ok" | "err") => void;
   onNewAdminMessage?: () => void;
 };
@@ -104,6 +106,8 @@ export default function TasksPanel({
   workerName,
   workerEmail,
   workerRole,
+  focusTaskId,
+  onFocusTaskHandled,
   onNewAdminMessage,
 }: Props) {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
@@ -137,6 +141,10 @@ export default function TasksPanel({
 
   // Drawer & Modals
   const [activeTask, setActiveTask] = useState<TaskRow | null>(null);
+  const drawerTask = useMemo(
+    () => activeTask ?? (focusTaskId ? tasks.find((t) => t.id === focusTaskId) ?? null : null),
+    [activeTask, focusTaskId, tasks],
+  );
   const [activeProjectChat, setActiveProjectChat] = useState<ProjectRow | null>(null);
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
@@ -446,17 +454,15 @@ export default function TasksPanel({
 
     let startDateStr = "";
     if (task.startDate) {
-      const val = task.startDate as any;
-      const d = typeof val.toDate === "function" ? val.toDate() : new Date(val);
-      if (!isNaN(d.getTime())) {
+      const d = parseTaskDueDate(task.startDate);
+      if (d) {
         startDateStr = localYmd(d);
       }
     }
     let dateStr = "";
     if (task.dueDate) {
-      const val = task.dueDate as any;
-      const d = typeof val.toDate === "function" ? val.toDate() : new Date(val);
-      if (!isNaN(d.getTime())) {
+      const d = parseTaskDueDate(task.dueDate);
+      if (d) {
         dateStr = localYmd(d);
       }
     }
@@ -1052,7 +1058,7 @@ export default function TasksPanel({
           {/* Sort order */}
           <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as any)}
+            onChange={(e) => setSortBy(e.target.value as "due" | "priority" | "newest" | "title")}
             className="brutal-input w-auto min-w-[135px]"
             aria-label="Sort tasks"
           >
@@ -1495,12 +1501,15 @@ export default function TasksPanel({
       {/* Task Detail Drawer */}
       <TaskDetailDrawer
         db={db}
-        task={activeTask}
+        task={drawerTask}
         uid={uid}
         workerName={workerName}
         workers={workers}
-        canManage={canManageTask(activeTask)}
-        onClose={() => setActiveTask(null)}
+        canManage={canManageTask(drawerTask)}
+        onClose={() => {
+          setActiveTask(null);
+          onFocusTaskHandled?.();
+        }}
         onStartTask={startTask}
         onSubmitApproval={submitApproval}
         onUndoSubmission={undoSubmission}

@@ -25,6 +25,8 @@ export const CHECKIN_TRIGGER_MS = CHECKIN_CYCLE_MS - CHECKIN_EARLY_WINDOW_SECOND
 export const SHIFT_WARNING_BEFORE_MS = 15 * 60 * 1000;
 /** Default grace window after reaching shift limit before auto clock-out (2 minutes). */
 export const DEFAULT_AUTO_CLOCK_OUT_GRACE_MS = 2 * 60 * 1000;
+/** Hard absolute upper bound for any single shift duration (16 hours) to prevent corrupt-field infinite shifts. */
+export const MAX_ABSOLUTE_SHIFT_MS = 16 * 60 * 60 * 1000;
 
 export type AutoClockOutReason = "shift_limit_reached" | "past_day_unclosed";
 
@@ -37,19 +39,24 @@ export type ShiftLifecycleAction =
   | "ok";
 
 export interface ShiftLifecycleSessionInput {
+  /** Optional workSession doc ID (used to guard out external mission docs). */
+  id?: string;
+  /** External mission sessions are excluded from regular shift lifecycle notifications. */
+  isExternalMission?: boolean;
   /** Calendar date in Africa/Cairo ("YYYY-MM-DD"). */
   date: string;
   isActive: boolean;
-  /** First clock-in of the day (epoch ms). */
-  startTimeMs: number;
+  /** First clock-in of the day (epoch ms). Missing/invalid startTimeMs returns action="inactive". */
+  startTimeMs: number | null | undefined;
   /** Start of the currently running segment (epoch ms). */
-  segmentStartMs: number;
+  segmentStartMs?: number | null;
   /** Banked work time from earlier closed segments today (ms). */
   priorMs: number;
   presenceStatus?: string | null;
   /** Authoritative epoch ms of last confirmed 2h check-in (or segment start). */
   lastActiveCheckAtMs?: number | null;
   standardHours?: number | null;
+  /** Informational only — ignored by evaluateShiftLifecycle unless explicitly approved via opts.overtimeMinutes. */
   overtimeMinutes?: number | null;
   allowedShiftMs?: number | null;
   /** Dedup: `lastActiveCheckAtMs` value for which 2h check-in push was already sent. */
@@ -119,39 +126,53 @@ function parseHmMinutes(hm: string | undefined, fallbackMin: number): number {
 export function computeAllowedShiftMs(standardHours = 8, overtimeMinutes = 0): number {
   const stdH =
     typeof standardHours === "number" && Number.isFinite(standardHours) && standardHours > 0
-      ? standardHours
+      ? Math.min(standardHours, 16)
       : 8;
   const otM =
     typeof overtimeMinutes === "number" && Number.isFinite(overtimeMinutes) && overtimeMinutes > 0
       ? overtimeMinutes
       : 0;
-  return Math.round(stdH * 3_600_000) + Math.round(otM * 60_000);
+  return Math.min(MAX_ABSOLUTE_SHIFT_MS, Math.round(stdH * 3_600_000) + Math.round(otM * 60_000));
 }
 
 /**
- * Resolves authoritative overtime minutes for `todayCairoYmd` from `exceptionRequests`
- * (summing all non-rejected today overtime requests so HR approvals count even before
- * `workSessions.overtimeMinutes` catches up, and rejected OT stops extending the shift).
- * Falls back to `sessionOvertimeMinutes` only when no today overtime request docs exist.
+ * Resolves authoritative ADMIN-APPROVED overtime minutes for `todayCairoYmd` from
+ * `exceptionRequests`. Pending or rejected overtime requests NEVER extend a shift or
+ * accrue overtime until an admin explicitly approves them (`status === "approved"`).
+ * Never falls back to unverified `workSessions.overtimeMinutes`.
  */
 export function resolveTodayOvertimeMinutes(
   todayCairoYmd: string,
   exceptions: ReadonlyArray<Record<string, unknown>>,
-  sessionOvertimeMinutes?: number | null,
 ): number {
-  const todayOtRequests = (exceptions || []).filter(
-    (x) => x && x.type === "overtime" && String(x.exceptionDate || "") === todayCairoYmd,
-  );
-  if (todayOtRequests.length > 0) {
-    return todayOtRequests
-      .filter((x) => String(x.status || "pending") !== "rejected")
-      .reduce((sum, x) => sum + Math.max(0, Number(x.lateMinutes) || 0), 0);
-  }
-  return typeof sessionOvertimeMinutes === "number" &&
-    Number.isFinite(sessionOvertimeMinutes) &&
-    sessionOvertimeMinutes > 0
-    ? Math.round(sessionOvertimeMinutes)
-    : 0;
+  return (exceptions || [])
+    .filter(
+      (x) =>
+        x &&
+        x.type === "overtime" &&
+        String(x.exceptionDate || x.date || "").slice(0, 10) === todayCairoYmd &&
+        String(x.status || "") === "approved",
+    )
+    .reduce((sum, x) => sum + Math.max(0, Number(x.lateMinutes ?? x.overtimeMinutes) || 0), 0);
+}
+
+/**
+ * Returns today's pending (awaiting admin approval) overtime minutes purely for
+ * informational UI display. Pending minutes MUST NOT extend `allowedMs` or shift end.
+ */
+export function resolveTodayPendingOvertimeMinutes(
+  todayCairoYmd: string,
+  exceptions: ReadonlyArray<Record<string, unknown>>,
+): number {
+  return (exceptions || [])
+    .filter(
+      (x) =>
+        x &&
+        x.type === "overtime" &&
+        String(x.exceptionDate || x.date || "").slice(0, 10) === todayCairoYmd &&
+        (!x.status || String(x.status) === "pending"),
+    )
+    .reduce((sum, x) => sum + Math.max(0, Number(x.lateMinutes ?? x.overtimeMinutes) || 0), 0);
 }
 
 export function computeSessionElapsedMs(
@@ -166,7 +187,7 @@ export function computeSessionElapsedMs(
     isActive && Number.isFinite(segmentStartMs) ? Math.max(0, nowMs - segmentStartMs) : 0;
   const raw = safePrior + running;
   if (typeof capMs === "number" && Number.isFinite(capMs) && capMs > 0) {
-    return Math.min(raw, Math.max(safePrior, capMs));
+    return Math.min(raw, capMs);
   }
   return raw;
 }
@@ -174,6 +195,13 @@ export function computeSessionElapsedMs(
 /**
  * Evaluates what lifecycle state / action applies to a work session at `opts.nowMs`.
  * Pure & deterministic — runs identically on worker browser, admin live fallback, and server cron.
+ *
+ * Security & correctness guarantees:
+ * - External mission docs (`isExternalMission === true` or `id.startsWith("mission_")`) and
+ *   corrupt/ghost sessions with missing `startTimeMs` immediately return `action: "inactive"`
+ *   with all notification flags `false` (never fabricating `segmentStartMs = nowMs`).
+ * - `overtimeMinutes` comes STRICTLY from `opts.overtimeMinutes` (admin-approved requests,
+ *   defaulting to `0`). Unverified `session.overtimeMinutes` is intentionally ignored.
  */
 export function evaluateShiftLifecycle(
   session: ShiftLifecycleSessionInput,
@@ -181,24 +209,22 @@ export function evaluateShiftLifecycle(
 ): ShiftLifecycleEvaluation {
   const nowMs = opts.nowMs;
   const todayCairoYmd = opts.todayCairoYmd || cairoYmd(new Date(nowMs));
-  const sessionDate = session.date || cairoYmd(new Date(session.startTimeMs || nowMs));
 
   const standardHours =
     typeof opts.standardHours === "number" && Number.isFinite(opts.standardHours) && opts.standardHours > 0
-      ? opts.standardHours
+      ? Math.min(opts.standardHours, 16)
       : typeof session.standardHours === "number" &&
           Number.isFinite(session.standardHours) &&
           session.standardHours > 0
-        ? session.standardHours
+        ? Math.min(session.standardHours, 16)
         : 8;
 
+  // Approved-only overtime: NEVER fall back to unverified `session.overtimeMinutes`.
   const overtimeMinutes = Math.max(
     0,
     typeof opts.overtimeMinutes === "number" && Number.isFinite(opts.overtimeMinutes)
       ? opts.overtimeMinutes
-      : typeof session.overtimeMinutes === "number" && Number.isFinite(session.overtimeMinutes)
-        ? session.overtimeMinutes
-        : 0,
+      : 0,
   );
 
   const allowedMs = computeAllowedShiftMs(standardHours, overtimeMinutes);
@@ -210,14 +236,53 @@ export function evaluateShiftLifecycle(
       : DEFAULT_AUTO_CLOCK_OUT_GRACE_MS;
 
   const priorMs = Number.isFinite(session.priorMs) && session.priorMs > 0 ? session.priorMs : 0;
-  const startTimeMs = Number.isFinite(session.startTimeMs) ? session.startTimeMs : nowMs;
-  const segmentStartMs = Number.isFinite(session.segmentStartMs) ? session.segmentStartMs : startTimeMs;
+  const isExternalMission =
+    session.isExternalMission === true || Boolean(session.id?.startsWith("mission_"));
+  const hasValidStart =
+    typeof session.startTimeMs === "number" &&
+    Number.isFinite(session.startTimeMs) &&
+    session.startTimeMs > 0;
+
+  // Reject inactive, external mission, or corrupt/ghost sessions without a valid startTimeMs
+  if (!session.isActive || isExternalMission || !hasValidStart) {
+    const safeCap = Math.min(priorMs, allowedMs);
+    return {
+      action: "inactive",
+      autoClockOutReason: null,
+      standardHours,
+      overtimeMinutes,
+      allowedMs,
+      shiftLimitAtMs: hasValidStart ? (session.startTimeMs as number) + allowedMs : nowMs,
+      autoClockOutDeadlineMs: (hasValidStart ? (session.startTimeMs as number) + allowedMs : nowMs) + graceMs,
+      rawElapsedMs: priorMs,
+      cappedElapsedMs: safeCap,
+      cappedLogoutMs: nowMs,
+      cappedTotalWorkTimeMs: safeCap,
+      autoClockOutSecondsRemaining: 0,
+      lastCheckInMs: hasValidStart ? (session.startTimeMs as number) : 0,
+      checkInSecondsRemaining: CHECKIN_EARLY_WINDOW_SECONDS,
+      shouldSendAutoClockOutPush: false,
+      shouldSendShiftCompletePush: false,
+      shouldSendWarningPush: false,
+      shouldSendCheckInPush: false,
+      shouldMarkIdle: false,
+    };
+  }
+
+  const startTimeMs = session.startTimeMs as number;
+  const sessionDate = session.date || cairoYmd(new Date(startTimeMs));
+  const segmentStartMs =
+    typeof session.segmentStartMs === "number" &&
+    Number.isFinite(session.segmentStartMs) &&
+    session.segmentStartMs > 0
+      ? session.segmentStartMs
+      : startTimeMs;
 
   const normalLimitAtMs = segmentStartMs + Math.max(0, allowedMs - priorMs);
   let shiftLimitAtMs = normalLimitAtMs;
 
   // Early-arrival protection: if worker clocked in before shiftStartTime (e.g. 09:00 for 10:00 shift)
-  // under HR-POL-2026, do not auto-clock-out before the official shift end (18:00 + OT).
+  // under HR-POL-2026, do not auto-clock-out before the official shift end (18:00 + approved OT).
   if (opts.policy2026Enabled !== false) {
     const shiftStartMin = parseHmMinutes(opts.shiftStartTime, 10 * 60);
     const firstClockInMin = cairoMinutesOfDay(new Date(startTimeMs));
@@ -232,8 +297,8 @@ export function evaluateShiftLifecycle(
   }
 
   const autoClockOutDeadlineMs = shiftLimitAtMs + graceMs;
-  const rawElapsedMs = priorMs + (session.isActive ? Math.max(0, nowMs - segmentStartMs) : 0);
-  const cappedElapsedMs = Math.min(rawElapsedMs, Math.max(priorMs, allowedMs));
+  const rawElapsedMs = priorMs + Math.max(0, nowMs - segmentStartMs);
+  const cappedElapsedMs = Math.min(rawElapsedMs, allowedMs);
 
   const lastCheckInMs =
     typeof session.lastActiveCheckAtMs === "number" &&
@@ -264,16 +329,12 @@ export function evaluateShiftLifecycle(
     shouldMarkIdle: false,
   };
 
-  if (!session.isActive) {
-    return { ...base, action: "inactive" };
-  }
-
   // Priority 1: Past-day unclosed session (session.date < todayCairoYmd)
   if (sessionDate < todayCairoYmd) {
     const endOfDayMs = cairoEndOfDayMs(sessionDate);
     const cappedLogoutMs = Math.max(segmentStartMs, Math.min(shiftLimitAtMs, endOfDayMs));
     const segmentSpanMs = Math.max(0, cappedLogoutMs - segmentStartMs);
-    const cappedTotalWorkTimeMs = Math.min(Math.max(priorMs, priorMs + segmentSpanMs), Math.max(priorMs, allowedMs));
+    const cappedTotalWorkTimeMs = Math.min(Math.max(priorMs, priorMs + segmentSpanMs), allowedMs);
     return {
       ...base,
       action: "auto_clock_out",
@@ -289,7 +350,7 @@ export function evaluateShiftLifecycle(
   // Strictly suppresses 2h check-in, idle marking, 15m warning, and shift-complete push.
   if (nowMs >= autoClockOutDeadlineMs) {
     const cappedLogoutMs = Math.max(segmentStartMs, shiftLimitAtMs);
-    const cappedTotalWorkTimeMs = Math.min(Math.max(priorMs, rawElapsedMs), Math.max(priorMs, allowedMs));
+    const cappedTotalWorkTimeMs = Math.min(Math.max(priorMs, rawElapsedMs), allowedMs);
     return {
       ...base,
       action: "auto_clock_out",
@@ -312,7 +373,7 @@ export function evaluateShiftLifecycle(
       ...base,
       action: "shift_complete",
       cappedLogoutMs: Math.max(segmentStartMs, shiftLimitAtMs),
-      cappedTotalWorkTimeMs: Math.min(Math.max(priorMs, rawElapsedMs), Math.max(priorMs, allowedMs)),
+      cappedTotalWorkTimeMs: Math.min(Math.max(priorMs, rawElapsedMs), allowedMs),
       autoClockOutSecondsRemaining,
       shouldSendShiftCompletePush: session.shiftCompleteNotifiedForMs !== allowedMs,
     };
