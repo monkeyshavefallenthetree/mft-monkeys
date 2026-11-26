@@ -212,11 +212,17 @@ async function callGeminiNative(params: {
   fetchImpl: typeof fetch;
   timeoutMs: number;
 }): Promise<{ ok: true; text: string } | { ok: false; status?: number; reason: string }> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const isVertexExpress = params.apiKey.startsWith("AQ.");
+  const url = isVertexExpress
+    ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(params.model)}:generateContent`
+    : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent`;
   try {
     const res = await params.fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": params.apiKey,
+      },
       signal: buildAbortSignal(params.timeoutMs),
       body: JSON.stringify({
         systemInstruction: {
@@ -353,12 +359,21 @@ export async function callAiGateway(
     if (provider === "gemini") {
       const apiKey = readEnv(env, "GEMINI_API_KEY");
       if (!apiKey) continue;
-      const models = dedupeModels([
-        readEnv(env, "GEMINI_MODEL"),
-        "gemini-2.5-flash",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash-lite",
-      ]);
+      const isVertexExpress = apiKey.startsWith("AQ.");
+      const models = isVertexExpress
+        ? dedupeModels([
+            readEnv(env, "GEMINI_MODEL"),
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+          ])
+        : dedupeModels([
+            readEnv(env, "GEMINI_MODEL"),
+            "gemini-2.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+          ]);
       for (const model of models) {
         const out = await callGeminiNative({
           apiKey,

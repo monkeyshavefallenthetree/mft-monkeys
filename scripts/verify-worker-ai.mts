@@ -780,6 +780,96 @@ await test("Gateway falls through custom(500) -> opencode(403) -> groq(429) -> g
   assert.equal(extracted.parsed?.actions?.length, 1);
 });
 
+await test("Vertex AI Express AQ. key routes to aiplatform.googleapis.com with x-goog-api-key header & fallback; AIza key routes to generativelanguage.googleapis.com", async () => {
+  const vertexCalls: Array<{ url: string; headers: Record<string, string>; contents: Array<{ role?: string }> }> = [];
+  const vertexFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers as Record<string, string>) || {};
+    const body = JSON.parse(String(init?.body || "{}")) as { contents?: Array<{ role?: string }> };
+    vertexCalls.push({ url, headers, contents: body.contents ?? [] });
+
+    if (url.includes("/models/gemini-2.5-flash:generateContent")) {
+      return new Response(JSON.stringify({ error: { message: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (url.includes("/models/gemini-2.5-flash-lite:generateContent")) {
+      return new Response(JSON.stringify({ error: { message: "RESOURCE_EXHAUSTED" } }), { status: 429 });
+    }
+    if (url.includes("/models/gemini-2.0-flash:generateContent")) {
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Vertex Express reply OK" }] } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("unexpected", { status: 500 });
+  }) as typeof fetch;
+
+  const vertexKey = "AQ.Ab8RN6MockVertexExpressKey123";
+  const vRes = await callAiGateway(
+    {
+      systemPrompt: "Helper",
+      messages: [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: "Hello!" },
+        { role: "user", content: "My tasks?" },
+      ],
+    },
+    { fetchImpl: vertexFetch, env: { GEMINI_API_KEY: vertexKey } },
+  );
+
+  assert.equal(vRes.ok, true);
+  assert.equal(vRes.provider, "gemini");
+  assert.equal(vRes.model, "gemini-2.0-flash");
+  assert.equal(vRes.text, "Vertex Express reply OK");
+  assert.equal(vertexCalls.length, 3);
+  for (const call of vertexCalls) {
+    assert.ok(
+      call.url.startsWith("https://aiplatform.googleapis.com/v1/publishers/google/models/"),
+      `Expected Vertex Express URL, got ${call.url}`,
+    );
+    assert.ok(!call.url.includes("?key="), "API key must NEVER be in the URL");
+    assert.ok(!call.url.includes(vertexKey), "API key must NEVER be in the URL");
+    assert.equal(call.headers["x-goog-api-key"], vertexKey);
+    assert.deepEqual(
+      call.contents.map((c) => c.role),
+      ["user", "model", "user"],
+      "Every Vertex Express contents entry must have explicit role",
+    );
+  }
+
+  // Standard AI Studio AIza... key must route to generativelanguage.googleapis.com (with x-goog-api-key header, no key in URL)
+  const studioCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const studioFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers as Record<string, string>) || {};
+    studioCalls.push({ url, headers });
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "AI Studio reply OK" }] } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const studioKey = "AIzaSyMockStudioKey456";
+  const sRes = await callAiGateway(
+    { systemPrompt: "Helper", messages: [{ role: "user", content: "Hi" }] },
+    { fetchImpl: studioFetch, env: { GEMINI_API_KEY: studioKey } },
+  );
+
+  assert.equal(sRes.ok, true);
+  assert.equal(sRes.provider, "gemini");
+  assert.equal(sRes.model, "gemini-2.5-flash");
+  assert.equal(studioCalls.length, 1);
+  assert.equal(
+    studioCalls[0]!.url,
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+  );
+  assert.ok(!studioCalls[0]!.url.includes("?key="), "AI Studio URL must not expose key in query string");
+  assert.equal(studioCalls[0]!.headers["x-goog-api-key"], studioKey);
+});
+
 await test("Gateway falls through to OpenRouter (`openrouter/free` w/ required headers) and to `local` when all fail", async () => {
   let capturedHeaders: Record<string, string> = {};
   let capturedModel = "";
