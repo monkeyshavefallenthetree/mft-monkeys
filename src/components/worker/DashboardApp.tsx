@@ -14,7 +14,12 @@ import {
 } from "@/lib/sound";
 import { getFirebase, isFirebaseConfigured } from "@/lib/firebase";
 import { markAlertRead, markAlertsRead, subscribeAlertsForWorker, type AlertRow } from "@/lib/worker/alerts";
-import { subscribeChatNotifications, type ChatNotification } from "@/lib/worker/chatNotifications";
+import {
+  markChatNotificationRead,
+  markChatNotificationsRead,
+  subscribeChatNotifications,
+  type ChatNotification,
+} from "@/lib/worker/chatNotifications";
 import {
   loadWorkerExceptions,
   subscribeWorkerExceptions,
@@ -123,6 +128,7 @@ import PermissionLeaveCard from "./PermissionLeaveCard";
 import ExpensesPanel from "./ExpensesPanel";
 import PwaPushBanner from "./PwaPushBanner";
 import WorkerAiAssistant from "./WorkerAiAssistant";
+import WorkerNotificationCenter from "./WorkerNotificationCenter";
 import { notifyAdmins } from "@/lib/worker/adminNotifications";
 import { sendWebPushToWorkers, showBackgroundNotification } from "@/lib/worker/webPush";
 
@@ -321,6 +327,7 @@ export default function DashboardApp() {
   const [overtimeSubmitting, setOvertimeSubmitting] = useState(false);
   const [isProactiveOvertimeOpen, setIsProactiveOvertimeOpen] = useState(false);
   const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
+  const [notifSettingsSignal, setNotifSettingsSignal] = useState(0);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
   const autoClockOutInFlightRef = useRef(false);
   const notifInFlightRef = useRef<Set<string>>(new Set());
@@ -2724,7 +2731,13 @@ export default function DashboardApp() {
               playTerminalBeep();
               toast.info(`💬 Message from ${n.senderName}`, {
                 description: `${n.taskTitle}: ${n.messagePreview}`,
-                action: { label: "View", onClick: () => setTab("tasks") },
+                action: {
+                  label: "View",
+                  onClick: () => {
+                    if (n.taskId) setFocusTaskId(n.taskId);
+                    setTab("tasks");
+                  },
+                },
               });
               if (document.visibilityState !== "visible") {
                 void showBackgroundNotification({
@@ -2797,6 +2810,33 @@ export default function DashboardApp() {
       toast.error("Couldn't update alerts");
     } finally {
       setMarkingAll(false);
+    }
+  }
+
+  async function onMarkChatRead(chatNotifId: string) {
+    const fb = getFirebase();
+    if (!fb || !uid || !chatNotifId) return;
+    const prev = chatNotifications;
+    setChatNotifications((list) => list.filter((n) => n.id !== chatNotifId));
+    try {
+      await markChatNotificationRead(fb.db, chatNotifId);
+    } catch {
+      setChatNotifications(prev);
+      toast.error("Couldn't mark message notification as read");
+    }
+  }
+
+  async function onMarkAllChatsRead(chatNotifIds: string[]) {
+    const fb = getFirebase();
+    if (!fb || !uid || !chatNotifIds.length) return;
+    const idSet = new Set(chatNotifIds);
+    const prev = chatNotifications;
+    setChatNotifications((list) => list.filter((n) => !idSet.has(n.id)));
+    try {
+      await markChatNotificationsRead(fb.db, chatNotifIds);
+    } catch {
+      setChatNotifications(prev);
+      toast.error("Couldn't mark chat notifications as read");
     }
   }
 
@@ -3319,6 +3359,35 @@ export default function DashboardApp() {
                 <span className="hidden sm:inline">AI Help</span>
               </button>
             )}
+
+            {/* Header Notification Center */}
+            <WorkerNotificationCenter
+              key={uid}
+              db={firebaseClient.db}
+              uid={uid}
+              workerName={
+                profile.firstName
+                  ? `${profile.firstName} ${profile.lastName ?? ""}`.trim()
+                  : (profile.email ?? "Worker")
+              }
+              todayCairoYmd={todayYmd}
+              nowMs={nowServerMs}
+              alerts={alerts}
+              chatNotifications={chatNotifications}
+              exceptions={exceptions}
+              soundOn={soundOn}
+              onToggleSound={toggleSound}
+              onMarkAlertRead={onMarkRead}
+              onMarkAllAlertsRead={onMarkAllRead}
+              onMarkChatRead={onMarkChatRead}
+              onMarkAllChatsRead={onMarkAllChatsRead}
+              onNavigateTab={(nextTab) => setTab(nextTab)}
+              onOpenTask={(taskId) => {
+                setFocusTaskId(taskId);
+                setTab("tasks");
+              }}
+              openSettingsSignal={notifSettingsSignal}
+            />
 
             {/* Theme switcher */}
             <button
@@ -5866,17 +5935,7 @@ export default function DashboardApp() {
             }
           }}
           onOpenPushSetup={() => {
-            try {
-              sessionStorage.removeItem("mft.pwaBanner.dismissed");
-            } catch {
-              /* ignore */
-            }
-            const banner = document.getElementById("worker-pwa-push-banner");
-            if (banner && banner.offsetHeight > 0) {
-              banner.scrollIntoView({ behavior: "smooth", block: "center" });
-            } else {
-              setTab("profile");
-            }
+            setNotifSettingsSignal((n) => n + 1);
           }}
           onOpenTask={(taskId) => {
             setFocusTaskId(taskId);

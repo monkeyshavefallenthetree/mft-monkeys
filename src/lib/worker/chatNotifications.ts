@@ -110,6 +110,18 @@ export async function markChatNotificationRead(
   });
 }
 
+export async function markChatNotificationsRead(
+  db: Firestore,
+  notificationIds: string[],
+): Promise<void> {
+  if (!notificationIds.length) return;
+  const batch = writeBatch(db);
+  notificationIds.forEach((id) =>
+    batch.update(doc(db, "chatNotifications", id), { isRead: true }),
+  );
+  await batch.commit();
+}
+
 export async function sendChatNotificationToAdmin(
   db: Firestore,
   params: {

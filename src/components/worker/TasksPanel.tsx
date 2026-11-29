@@ -141,11 +141,23 @@ export default function TasksPanel({
 
   // Drawer & Modals
   const [activeTask, setActiveTask] = useState<TaskRow | null>(null);
-  const drawerTask = useMemo(
-    () => activeTask ?? (focusTaskId ? tasks.find((t) => t.id === focusTaskId) ?? null : null),
-    [activeTask, focusTaskId, tasks],
-  );
   const [activeProjectChat, setActiveProjectChat] = useState<ProjectRow | null>(null);
+  const focusProjectId = focusTaskId?.startsWith("project:")
+    ? focusTaskId.slice("project:".length).trim()
+    : null;
+  const focusedProject = useMemo(
+    () => (focusProjectId ? projects.find((p) => p.id === focusProjectId) ?? null : null),
+    [focusProjectId, projects],
+  );
+  const focusedTask = useMemo(
+    () =>
+      focusTaskId && !focusProjectId
+        ? tasks.find((t) => t.id === focusTaskId) ?? null
+        : null,
+    [focusTaskId, focusProjectId, tasks],
+  );
+  const drawerTask = focusedTask ?? (focusedProject ? null : activeTask);
+  const modalProjectChat = focusedProject ?? (focusedTask ? null : activeProjectChat);
   const [modalMode, setModalMode] = useState<"create" | "edit" | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
 
@@ -1522,12 +1534,15 @@ export default function TasksPanel({
       {/* Project Group Chat Modal */}
       <ProjectGroupChatModal
         db={db}
-        project={activeProjectChat}
+        project={modalProjectChat}
         tasks={tasks}
         workers={workers}
         uid={uid}
         workerName={workerName}
-        onClose={() => setActiveProjectChat(null)}
+        onClose={() => {
+          setActiveProjectChat(null);
+          onFocusTaskHandled?.();
+        }}
         onNewAdminMessage={onNewAdminMessage}
       />
 

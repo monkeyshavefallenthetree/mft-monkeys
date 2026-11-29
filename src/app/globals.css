@@ -124,6 +124,33 @@
     @apply inline-flex items-center rounded-md border border-zinc-200 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide dark:border-zinc-700;
   }
 
+  /* Cohesive Linear/Vercel/Raycast filter tab underline indicator (shared with Admin) */
+  .mft-tab-btn {
+    position: relative;
+    transition: color 0.15s ease;
+  }
+  .mft-tab-btn::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 2.5px;
+    border-radius: 9999px;
+    background: transparent;
+    transition: background-color 0.16s ease, transform 0.16s ease;
+  }
+  .mft-tab-btn[aria-selected="true"]::after {
+    background: var(--mft-primary);
+  }
+  .mft-no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .mft-no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
   .animate-fade-in { animation: mft-fade-in 0.25s ease-out both; }
   .animate-slide-up { animation: mft-slide-up 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
   .animate-scale-in { animation: mft-scale-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both; }

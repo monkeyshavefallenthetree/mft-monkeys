@@ -103,6 +103,15 @@ const {
   isNativeExpoPushToken,
 } = await import("../src/lib/worker/webPush.ts");
 
+const { isAlertForWorker } = await import("../src/lib/worker/alerts.ts");
+
+const {
+  buildWorkerNotificationFeed,
+  filterWorkerNotifications,
+  groupNotificationsByCairoDay,
+  formatWorkerNotifTime,
+} = await import("../src/lib/worker/notificationFeed.ts");
+
 const webPushRoute = await import("../src/app/api/web-push/route.ts");
 const expoPushRoute = await import("../src/app/api/expo-push/route.ts");
 const serverTimeRoute = await import("../src/app/api/server-time/route.ts");
@@ -1105,6 +1114,134 @@ await test("Static Round-2 security & contract invariants hold across worker sou
   const notifSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "adminNotifications.ts"), "utf8");
   assert.ok(notifSrc.includes("runTransaction"), "adminNotifications.ts must use runTransaction for dedupeDocId");
   assert.ok(notifSrc.includes("mft-ev-"), "adminNotifications.ts must pass deterministic mft-ev- tag to Web Push");
+});
+
+/* ─────────────────── [7] Header Notification Center UX & Strict Isolation ─────────────────── */
+console.log("\n[7] Header Notification Center UX, Cairo Grouping & Strict Worker Isolation");
+
+await test("isAlertForWorker strictly blocks adminNotif and admin_push_sub even if workerId or recipient='all' is set", () => {
+  assert.equal(isAlertForWorker({ adminNotif: true, workerId: "w1", recipient: "all" }, "w1"), false);
+  assert.equal(isAlertForWorker({ type: "admin_push_sub", workerId: "w1", recipients: ["w1"] }, "w1"), false);
+  assert.equal(isAlertForWorker({ workerId: "w2", title: "Other worker" }, "w1"), false);
+  assert.equal(isAlertForWorker({ recipients: ["w2"] }, "w1"), false);
+  assert.equal(isAlertForWorker({ workerId: "w1", title: "Direct notice" }, "w1"), true);
+  assert.equal(isAlertForWorker({ recipient: "all", title: "Company broadcast" }, "w1"), true);
+  assert.equal(isAlertForWorker({ recipients: ["w1", "w3"] }, "w1"), true);
+  assert.equal(isAlertForWorker({ recipients: ["all"] }, "w1"), true);
+});
+
+await test("buildWorkerNotificationFeed strips admin/foreign items, groups by Cairo Today/Yesterday/Earlier across UTC midnight, and filters accurately", () => {
+  // Choose 2026-10-21 00:30 Cairo (which is 2026-10-20 21:30 UTC under UTC+3 DST!)
+  // This explicitly tests TZ=UTC vs Africa/Cairo midnight boundary accuracy.
+  const nowMs = cairoAtYmdMinutes("2026-10-21", 30).getTime();
+  const todayYmd = "2026-10-21";
+  const todayItemMs = cairoAtYmdMinutes("2026-10-21", 10).getTime(); // 20m ago (Today in Cairo, Yesterday in UTC!)
+  const yesterdayItemMs = cairoAtYmdMinutes("2026-10-20", 23 * 60 + 45).getTime(); // Yesterday in Cairo
+  const earlierItemMs = cairoAtYmdMinutes("2026-10-18", 12 * 60).getTime(); // 3 days ago in Cairo
+
+  const feed = buildWorkerNotificationFeed({
+    uid: "worker-A",
+    nowMs,
+    alerts: [
+      { id: "admin-leak", adminNotif: true, title: "Admin only", message: "Secret", isRead: false, sentAt: { toDate: () => new Date(todayItemMs) } as any },
+      { id: "admin-sub", type: "admin_push_sub", title: "Push sub", message: "Secret", isRead: false, sentAt: { toDate: () => new Date(todayItemMs) } as any },
+      { id: "hr-1", title: "Policy Update", message: "New schedule", priority: "high", isRead: false, sentAt: { toDate: () => new Date(todayItemMs) } as any },
+      { id: "task-1", title: "Task assigned", message: "Edit video", type: "task_assigned", taskId: "t-99", isRead: true, sentAt: { toDate: () => new Date(earlierItemMs) } as any },
+    ],
+    chatNotifications: [
+      { id: "c-foreign", recipientUid: "worker-B", senderName: "Other", senderRole: "admin", taskId: "t-2", taskTitle: "Secret", messagePreview: "Nope", isRead: false, createdAt: { toDate: () => new Date(todayItemMs) } as any },
+      { id: "c-own", recipientUid: "worker-A", senderName: "Manager", senderRole: "admin", taskId: "t-1", taskTitle: "Reel #4", messagePreview: "Looks great", isRead: false, createdAt: { toDate: () => new Date(yesterdayItemMs) } as any },
+    ],
+    exceptions: [
+      { id: "ex-foreign", workerId: "worker-B", type: "overtime", status: "approved", exceptionDate: "2026-10-20", lateMinutes: 60, reviewedAt: { toDate: () => new Date(todayItemMs) } as any } as any,
+      { id: "ex-pending", workerId: "worker-A", type: "overtime", status: "pending", exceptionDate: "2026-10-21", lateMinutes: 60, createdAt: { toDate: () => new Date(todayItemMs) } as any } as any,
+      { id: "ex-approved", workerId: "worker-A", type: "overtime", status: "approved", exceptionDate: "2026-10-20", lateMinutes: 90, reviewedAt: { toDate: () => new Date(yesterdayItemMs - 60_000) } as any } as any,
+    ],
+    ackedExceptionKeys: new Set(),
+  });
+
+  // Admin & foreign records MUST be completely stripped
+  const ids = feed.map((i) => i.id);
+  assert.ok(!ids.some((id) => id.includes("admin-leak") || id.includes("admin-sub") || id.includes("c-foreign") || id.includes("ex-foreign") || id.includes("ex-pending")));
+  assert.equal(feed.length, 4);
+
+  // Category & unread filters
+  assert.equal(filterWorkerNotifications(feed, "all").length, 4);
+  assert.equal(filterWorkerNotifications(feed, "unread").length, 3); // hr-1, c-own, ex-approved
+  assert.equal(filterWorkerNotifications(feed, "chat_tasks").length, 2); // c-own, task-1
+  assert.equal(filterWorkerNotifications(feed, "hr_shifts").length, 2); // hr-1, ex-approved
+
+  // Acknowledged exception becomes read
+  const feedAcked = buildWorkerNotificationFeed({
+    uid: "worker-A",
+    nowMs,
+    alerts: [],
+    chatNotifications: [],
+    exceptions: [
+      { id: "ex-approved", workerId: "worker-A", type: "overtime", status: "approved", exceptionDate: "2026-10-20", lateMinutes: 90, reviewedAt: { toDate: () => new Date(yesterdayItemMs) } as any } as any,
+    ],
+    ackedExceptionKeys: new Set(["ex-approved:approved"]),
+  });
+  assert.equal(feedAcked.length, 1);
+  assert.equal(feedAcked[0]!.isRead, true);
+
+  // Cairo grouping (Today / Yesterday / Earlier)
+  const groups = groupNotificationsByCairoDay(feed, todayYmd);
+  assert.deepEqual(groups.map((g) => g.key), ["today", "yesterday", "earlier"]);
+  assert.deepEqual(groups[0]!.items.map((i) => i.sourceId), ["hr-1"]);
+  assert.deepEqual(groups[1]!.items.map((i) => i.sourceId), ["c-own", "ex-approved"]);
+  assert.deepEqual(groups[2]!.items.map((i) => i.sourceId), ["task-1"]);
+
+  // Relative & Cairo tooltip formatting
+  const tsToday = formatWorkerNotifTime(groups[0]!.items[0]!, nowMs, todayYmd);
+  assert.equal(tsToday.short, "20m");
+  assert.ok(tsToday.tooltip.includes("2026-10-21") && tsToday.tooltip.includes("(Cairo)"));
+
+  const tsYesterdayRecent = formatWorkerNotifTime(groups[1]!.items[0]!, nowMs, todayYmd);
+  assert.equal(tsYesterdayRecent.short, "45m");
+  assert.ok(tsYesterdayRecent.tooltip.includes("2026-10-20"));
+
+  const tsYesterdayOlder = formatWorkerNotifTime(
+    {
+      timestampMs: cairoAtYmdMinutes("2026-10-20", 18 * 60).getTime(),
+      cairoDate: "2026-10-20",
+      cairoTimeLabel: "06:00 PM",
+    },
+    nowMs,
+    todayYmd,
+  );
+  assert.equal(tsYesterdayOlder.short, "Yesterday · 06:00 PM");
+
+  const tsEarlier = formatWorkerNotifTime(groups[2]!.items[0]!, nowMs, todayYmd);
+  assert.ok(tsEarlier.short.startsWith("10-18 · "));
+});
+
+await test("WorkerNotificationCenter UX & accessibility invariants hold", () => {
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes("<WorkerNotificationCenter"), "DashboardApp header must mount WorkerNotificationCenter");
+  assert.ok(dashSrc.includes("onMarkChatRead={onMarkChatRead}"), "DashboardApp must wire chat read handler to WorkerNotificationCenter");
+
+  const ncSrc = fs.readFileSync(
+    path.join(ROOT, "src", "components", "worker", "WorkerNotificationCenter.tsx"),
+    "utf8",
+  );
+  assert.ok(ncSrc.includes('id="worker-notifications-bell"'), "Bell trigger must expose worker-notifications-bell id");
+  assert.ok(ncSrc.includes('role="tablist"'), "Filter tabs must use role=tablist");
+  assert.ok(ncSrc.includes("aria-selected={selected}"), "Filter tabs must expose aria-selected");
+  assert.ok(ncSrc.includes('aria-controls="worker-notif-tabpanel"'), "Filter tabs must link to worker-notif-tabpanel via aria-controls");
+  assert.ok(ncSrc.includes('role="tabpanel"'), "Feed scroll container must expose role=tabpanel");
+  assert.ok(ncSrc.includes("mft-tab-btn"), "Filter tabs must use shared .mft-tab-btn underline utility");
+  assert.ok(ncSrc.includes("scrollIntoView({ block: \"nearest\", inline: \"nearest\" })"), "Filter tabs must auto-scroll selected tab into view");
+  assert.ok(ncSrc.includes("useReducedMotion"), "Notification Center must respect useReducedMotion()");
+  assert.ok(ncSrc.includes("createPortal"), "Notification Center must portal dialog/backdrop to escape header backdrop-blur containing block");
+
+  const tasksSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  assert.ok(tasksSrc.includes('focusTaskId?.startsWith("project:")'), "TasksPanel must resolve project: deep-links into ProjectGroupChatModal");
+  assert.ok(tasksSrc.includes("project={modalProjectChat}"), "TasksPanel must pass resolved modalProjectChat into ProjectGroupChatModal");
+
+  const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
+  assert.ok(cssSrc.includes(".mft-tab-btn"), "globals.css must define .mft-tab-btn");
+  assert.ok(cssSrc.includes(".mft-no-scrollbar"), "globals.css must define .mft-no-scrollbar");
 });
 
 /* ─────────────────────────── Summary ─────────────────────────── */

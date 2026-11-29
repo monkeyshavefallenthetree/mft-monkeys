@@ -18,10 +18,14 @@ export type AlertRow = {
   [k: string]: unknown;
 };
 
-function isAlertForWorker(data: Record<string, unknown>, uid: string): boolean {
+export function isAlertForWorker(data: Record<string, unknown>, uid: string): boolean {
+  // Never expose admin-only notifications or admin push subscription docs to workers
+  if (data.adminNotif === true || data.type === "admin_push_sub") return false;
   if (data.recipient === "all") return true;
   if (data.workerId === uid) return true;
-  if (Array.isArray(data.recipients) && data.recipients.includes(uid)) return true;
+  if (Array.isArray(data.recipients) && (data.recipients.includes(uid) || data.recipients.includes("all"))) {
+    return true;
+  }
   return false;
 }
 
