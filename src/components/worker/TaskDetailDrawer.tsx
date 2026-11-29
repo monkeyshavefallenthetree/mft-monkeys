@@ -1,10 +1,23 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Firestore } from "firebase/firestore";
 import { doc, updateDoc } from "firebase/firestore";
-import type { TaskRow, Subtask, WorkerRow } from "@/lib/worker/tasks";
-import { getTaskAssigneeIds, sanitizeSubtask, sanitizeSubtasks, updateTask } from "@/lib/worker/tasks";
+import type { ProjectRow, Subtask, TaskRow, WorkerRow } from "@/lib/worker/tasks";
+import {
+  getTaskAssigneeIds,
+  sanitizeSubtask,
+  sanitizeSubtasks,
+  updateTask,
+} from "@/lib/worker/tasks";
+import {
+  getProjectAccent,
+  getTaskDueStatus,
+  normalizeTaskPriority,
+  normalizeTaskStatus,
+  parseTaskDueDate,
+  resolveProjectName,
+} from "@/lib/worker/taskFilters";
 import TaskChat from "./TaskChat";
 import LinkifiedText from "./LinkifiedText";
 import { toast } from "@/lib/worker/feedback";
@@ -17,73 +30,99 @@ interface Props {
   uid: string;
   workerName: string;
   workers?: WorkerRow[];
+  projects?: ProjectRow[];
+  unreadChatCount?: number;
   canManage: boolean;
+  /** Suspend Escape closing while an overlying modal/dialog is active. */
+  suspendEscape?: boolean;
   onClose: () => void;
   onStartTask: (taskId: string) => Promise<void>;
   onSubmitApproval: (taskId: string) => Promise<void>;
   onUndoSubmission?: (taskId: string) => Promise<void>;
   onClaimTask?: (taskId: string) => Promise<void>;
   onEditTask?: (task: TaskRow) => void;
+  onOpenProjectChat?: (projectId: string) => void;
   onNewAdminMessage?: () => void;
   onTaskUpdated?: () => void;
 }
 
-const STATUS_CONFIG: Record<string, { label: string; badge: string; dot: string }> = {
-  assigned: { label: "Assigned", badge: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-400 dark:border-blue-900", dot: "bg-blue-500" },
-  "in-progress": { label: "In Progress", badge: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-400 dark:border-amber-900", dot: "bg-amber-500" },
-  "pending-approval": { label: "Pending Approval", badge: "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/50 dark:text-violet-400 dark:border-violet-900", dot: "bg-violet-500" },
-  completed: { label: "Completed", badge: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-400 dark:border-emerald-900", dot: "bg-emerald-500" },
+const STATUS_CONFIG: Record<
+  "assigned" | "in-progress" | "pending-approval" | "completed",
+  { label: string; badge: string; dot: string }
+> = {
+  assigned: {
+    label: "To Do",
+    badge:
+      "border-sky-200/80 bg-sky-50/80 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300",
+    dot: "bg-sky-500",
+  },
+  "in-progress": {
+    label: "In Progress",
+    badge:
+      "border-amber-200/80 bg-amber-50/80 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300",
+    dot: "bg-amber-500",
+  },
+  "pending-approval": {
+    label: "In Review",
+    badge:
+      "border-violet-200/80 bg-violet-50/80 text-violet-700 dark:border-violet-900/60 dark:bg-violet-950/50 dark:text-violet-300",
+    dot: "bg-violet-500",
+  },
+  completed: {
+    label: "Completed",
+    badge:
+      "border-emerald-200/80 bg-emerald-50/80 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300",
+    dot: "bg-emerald-500",
+  },
 };
 
-const PRIORITY_CONFIG: Record<string, { label: string; badge: string }> = {
-  urgent: { label: "Urgent", badge: "bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-400 dark:border-red-900" },
-  high: { label: "High", badge: "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/50 dark:text-orange-400 dark:border-orange-900" },
-  medium: { label: "Medium", badge: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-400 dark:border-blue-900" },
-  low: { label: "Low", badge: "bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700" },
+const PRIORITY_CONFIG: Record<
+  "urgent" | "high" | "medium" | "low",
+  { label: string; badge: string; dot: string }
+> = {
+  urgent: {
+    label: "Urgent",
+    dot: "bg-red-500",
+    badge:
+      "border-red-200/80 bg-red-50/80 text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300",
+  },
+  high: {
+    label: "High",
+    dot: "bg-orange-500",
+    badge:
+      "border-orange-200/80 bg-orange-50/80 text-orange-700 dark:border-orange-900/60 dark:bg-orange-950/50 dark:text-orange-300",
+  },
+  medium: {
+    label: "Medium",
+    dot: "bg-sky-500",
+    badge:
+      "border-sky-200/80 bg-sky-50/80 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300",
+  },
+  low: {
+    label: "Low",
+    dot: "bg-zinc-400",
+    badge:
+      "border-zinc-200/80 bg-zinc-100/80 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+  },
 };
 
-function formatDueDate(val: unknown): { formatted: string; isOverdue: boolean; label: string } {
-  if (!val) return { formatted: "No deadline", isOverdue: false, label: "" };
-  let d: Date;
-  if (val && typeof (val as { toDate?: () => Date }).toDate === "function") {
-    d = (val as { toDate: () => Date }).toDate();
-  } else if (val instanceof Date) {
-    d = val;
-  } else {
-    d = new Date(String(val));
-  }
-  if (isNaN(d.getTime())) return { formatted: "Invalid date", isOverdue: false, label: "" };
-
-  const now = new Date();
-  const diffDays = Math.ceil((d.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-  const isOverdue = diffDays < 0;
-
-  let label = "";
-  if (diffDays === 0) label = "Due today";
-  else if (diffDays === 1) label = "Due tomorrow";
-  else if (diffDays > 1) label = `${diffDays} days left`;
-  else label = `${Math.abs(diffDays)} days overdue`;
-
-  return {
-    formatted: d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }),
-    isOverdue,
-    label,
-  };
-}
+const WORKFLOW_STEPS = [
+  { id: "assigned", label: "To Do" },
+  { id: "in-progress", label: "In Progress" },
+  { id: "pending-approval", label: "In Review" },
+  { id: "completed", label: "Completed" },
+] as const;
 
 function formatStartDate(val: unknown): { formatted: string; hasStart: boolean } {
-  if (!val) return { formatted: "Immediate", hasStart: false };
-  let d: Date;
-  if (val && typeof (val as { toDate?: () => Date }).toDate === "function") {
-    d = (val as { toDate: () => Date }).toDate();
-  } else if (val instanceof Date) {
-    d = val;
-  } else {
-    d = new Date(String(val));
-  }
-  if (isNaN(d.getTime())) return { formatted: "Immediate", hasStart: false };
+  const d = parseTaskDueDate(val);
+  if (!d) return { formatted: "Immediate", hasStart: false };
   return {
-    formatted: d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }),
+    formatted: d.toLocaleDateString("en-US", {
+      timeZone: "Africa/Cairo",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    }),
     hasStart: true,
   };
 }
@@ -101,13 +140,17 @@ export default function TaskDetailDrawer({
   uid,
   workerName,
   workers,
+  projects = [],
+  unreadChatCount = 0,
   canManage,
+  suspendEscape = false,
   onClose,
   onStartTask,
   onSubmitApproval,
   onUndoSubmission,
   onClaimTask,
   onEditTask,
+  onOpenProjectChat,
   onNewAdminMessage,
   onTaskUpdated,
 }: Props) {
@@ -125,27 +168,61 @@ export default function TaskDetailDrawer({
   const [selectedNewWorkerId, setSelectedNewWorkerId] = useState("");
   const [accessBusy, setAccessBusy] = useState(false);
 
+  const lightboxDialogRef = useRef<HTMLDialogElement>(null);
+  const detailsTabRef = useRef<HTMLButtonElement>(null);
+  const chatTabRef = useRef<HTMLButtonElement>(null);
+
+  // Sync native <dialog> lightbox (modern-web-guidance: dialog)
   useEffect(() => {
+    const dialog = lightboxDialogRef.current;
+    if (!dialog) return;
+    if (lightboxPhoto) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [lightboxPhoto]);
+
+  useEffect(() => {
+    if (!task) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      if (e.defaultPrevented || lightboxPhoto || suspendEscape) return;
+      if (typeof document !== "undefined" && document.querySelector("dialog[open]")) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [task, lightboxPhoto, suspendEscape, onClose]);
 
   if (!task) return null;
 
-  const st = STATUS_CONFIG[task.status ?? "assigned"] ?? STATUS_CONFIG.assigned;
-  const pr = PRIORITY_CONFIG[task.priority?.toLowerCase() ?? "medium"] ?? PRIORITY_CONFIG.medium;
+  const statusKey = normalizeTaskStatus(task.status);
+  const priorityKey = normalizeTaskPriority(task.priority);
+  const st = STATUS_CONFIG[statusKey];
+  const pr = PRIORITY_CONFIG[priorityKey];
   const start = formatStartDate(task.startDate);
-  const due = formatDueDate(task.dueDate);
+  const due = getTaskDueStatus(task);
+  const dueFormatted = due.dueDate
+    ? due.dueDate.toLocaleDateString("en-US", {
+        timeZone: "Africa/Cairo",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      })
+    : "No deadline";
+
+  const projectDisplay = task.projectId
+    ? resolveProjectName(task.projectId, projects, task.projectName)
+    : task.projectName?.trim() || "";
+  const projectAccent = getProjectAccent(task.projectId);
 
   const assigneeIds = getTaskAssigneeIds(task);
-
   const isUnassigned =
     assigneeIds.length === 0 &&
     (!task.assignedWorkerName || task.assignedWorkerName.toLowerCase() === "unassigned") &&
-    (!task.workerName || (typeof task.workerName === "string" && task.workerName.toLowerCase() === "unassigned"));
+    (!task.workerName ||
+      (typeof task.workerName === "string" && task.workerName.toLowerCase() === "unassigned"));
 
   const getWorkerLabel = (id: string) => {
     if (id === uid) return workerName ? `${workerName} (You)` : "You";
@@ -164,7 +241,11 @@ export default function TaskDetailDrawer({
     if (task.assignedWorkerName && task.assignedWorkerName.toLowerCase() !== "unassigned") {
       return task.assignedWorkerName;
     }
-    if (task.workerName && typeof task.workerName === "string" && task.workerName.toLowerCase() !== "unassigned") {
+    if (
+      task.workerName &&
+      typeof task.workerName === "string" &&
+      task.workerName.toLowerCase() !== "unassigned"
+    ) {
       return task.workerName;
     }
     return "Unassigned";
@@ -213,8 +294,8 @@ export default function TaskDetailDrawer({
       onTaskUpdated?.();
       toast.success(
         addedWorkerId
-          ? "تم منح الصلاحية وإضافة الموظف للتاسك ✓"
-          : "تم تحديث قائمة المعينين على التاسك ✓",
+          ? "تم منح الصلاحية وإضافة الموظف للتاسك"
+          : "تم تحديث قائمة المعينين على التاسك",
       );
     } catch {
       toast.error("تعذر تحديث صلاحيات التاسك");
@@ -225,11 +306,12 @@ export default function TaskDetailDrawer({
 
   const subtasksList: Subtask[] = task.subtasks || [];
   const completedSubtasksCount = subtasksList.filter((s) => s.completed).length;
-  const subtasksPercent = subtasksList.length > 0 ? Math.round((completedSubtasksCount / subtasksList.length) * 100) : 0;
+  const subtasksPercent =
+    subtasksList.length > 0 ? Math.round((completedSubtasksCount / subtasksList.length) * 100) : 0;
 
   const handleToggleSubtask = async (subtaskId: string) => {
     if (!canManage) {
-      toast.warning("🔒 للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
+      toast.warning("للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
       return;
     }
     if (subtasksBusy) return;
@@ -238,8 +320,8 @@ export default function TaskDetailDrawer({
       const current = sanitizeSubtasks(task.subtasks);
       const targetSt = current.find((s) => s.id === subtaskId);
       const nextCompleted = targetSt ? !targetSt.completed : true;
-      const updated = current.map((st) =>
-        st.id === subtaskId ? { ...st, completed: !st.completed } : st,
+      const updated = current.map((item) =>
+        item.id === subtaskId ? { ...item, completed: !item.completed } : item,
       );
       await updateDoc(doc(db, "tasks", task.id), { subtasks: sanitizeSubtasks(updated) });
       task.subtasks = updated;
@@ -251,7 +333,7 @@ export default function TaskDetailDrawer({
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "subtask_toggled",
-        title: `${nextCompleted ? "☑️" : "⬜"} Checklist Updated: ${task.title || "Task"}`,
+        title: `Checklist Updated: ${task.title || "Task"}`,
         body: `${workerName || "Team Member"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done).`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
@@ -264,7 +346,7 @@ export default function TaskDetailDrawer({
       if (coWorkers.length > 0) {
         void sendWebPushToWorkers(db, {
           recipientUids: coWorkers,
-          title: `☑️ Checklist Updated: ${task.title || "Task"}`,
+          title: `Checklist Updated: ${task.title || "Task"}`,
           body: `${workerName || "Teammate"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done).`,
           tab: "tasks",
           taskId: task.id,
@@ -280,7 +362,7 @@ export default function TaskDetailDrawer({
   const handleAddSubtask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canManage) {
-      toast.warning("🔒 للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
+      toast.warning("للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
       return;
     }
     if (!newSubtaskTitle.trim() || subtasksBusy) return;
@@ -307,7 +389,7 @@ export default function TaskDetailDrawer({
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "subtask_added",
-        title: `➕ Subtask Added: ${task.title || "Task"}`,
+        title: `Subtask Added: ${task.title || "Task"}`,
         body: `${workerName || "Team Member"} added checklist item "${addedTitle}".`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
@@ -320,7 +402,7 @@ export default function TaskDetailDrawer({
       if (coWorkers.length > 0) {
         void sendWebPushToWorkers(db, {
           recipientUids: coWorkers,
-          title: `➕ Subtask Added: ${task.title || "Task"}`,
+          title: `Subtask Added: ${task.title || "Task"}`,
           body: `${workerName || "Teammate"} added "${addedTitle}" to the checklist.`,
           tab: "tasks",
           taskId: task.id,
@@ -333,12 +415,12 @@ export default function TaskDetailDrawer({
     }
   };
 
-  const handleStartEditSubtask = (st: Subtask) => {
+  const handleStartEditSubtask = (item: Subtask) => {
     if (!canManage) return;
-    setEditingSubtaskId(st.id);
-    setEditTitle(st.title);
-    setEditDesc(st.description || "");
-    setEditLink(st.link || "");
+    setEditingSubtaskId(item.id);
+    setEditTitle(item.title);
+    setEditDesc(item.description || "");
+    setEditLink(item.link || "");
   };
 
   const handleSaveEditSubtask = async () => {
@@ -346,15 +428,15 @@ export default function TaskDetailDrawer({
     setSubtasksBusy(true);
     try {
       const current = sanitizeSubtasks(task.subtasks);
-      const updated = current.map((st) =>
-        st.id === editingSubtaskId
+      const updated = current.map((item) =>
+        item.id === editingSubtaskId
           ? sanitizeSubtask({
-              ...st,
+              ...item,
               title: editTitle,
               description: editDesc,
               link: editLink,
             })
-          : st
+          : item,
       );
       await updateDoc(doc(db, "tasks", task.id), { subtasks: sanitizeSubtasks(updated) });
       task.subtasks = updated;
@@ -382,7 +464,7 @@ export default function TaskDetailDrawer({
     if (!canManage || subtasksBusy) return;
     setSubtasksBusy(true);
     try {
-      const updated = sanitizeSubtasks(subtasksList.filter((st) => st.id !== subtaskId));
+      const updated = sanitizeSubtasks(subtasksList.filter((item) => item.id !== subtaskId));
       await updateDoc(doc(db, "tasks", task.id), { subtasks: updated });
       task.subtasks = updated;
       onTaskUpdated?.();
@@ -393,11 +475,13 @@ export default function TaskDetailDrawer({
     }
   };
 
+  const currentStepIdx = WORKFLOW_STEPS.findIndex((s) => s.id === statusKey);
+
   return (
     <>
       {/* Backdrop */}
       <div
-        className="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs transition-opacity animate-fade-in"
+        className="fixed inset-0 z-40 bg-zinc-950/45 backdrop-blur-xs transition-opacity animate-fade-in"
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -405,63 +489,169 @@ export default function TaskDetailDrawer({
         }}
       />
 
-      {/* Drawer */}
+      {/* Studio Slide-Over Drawer */}
       <div
-        className="fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col bg-white shadow-2xl animate-slide-up dark:bg-zinc-900 border-l border-zinc-200 dark:border-zinc-800"
+        className="fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-zinc-200/85 bg-white shadow-2xl overscroll-contain animate-slide-up dark:border-zinc-800 dark:bg-zinc-950"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="task-drawer-title"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-start justify-between border-b border-zinc-200 p-5 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900">
-          <div className="min-w-0 flex-1 pr-4">
+        <header className="flex items-start justify-between gap-4 border-b border-zinc-200/85 bg-zinc-50/75 px-6 py-5 dark:border-zinc-800 dark:bg-zinc-900/70">
+          <div className="min-w-0 flex-1">
+            {/* Project badge + Access pill */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${st.badge}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} />
-                {st.label}
-              </span>
-              <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${pr.badge}`}>
-                {pr.label}
-              </span>
-              {task.department && (
-                <span className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                  {task.department}
+              {projectDisplay && (
+                <span
+                  dir="auto"
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold ${projectAccent.pill}`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${projectAccent.dot}`} aria-hidden />
+                  <span className="max-w-[200px] truncate">{projectDisplay}</span>
                 </span>
               )}
-              {canManage ? (
-                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">
-                  🔑 لديك صلاحية التعديل (Full Access)
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300">
-                  🔒 للعرض فقط (View Only)
+
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${st.badge}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} aria-hidden />
+                {st.label}
+              </span>
+
+              <span
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${pr.badge}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${pr.dot}`} aria-hidden />
+                {pr.label}
+              </span>
+
+              {task.department && (
+                <span className="rounded-lg border border-zinc-200/80 bg-white px-2 py-0.5 text-[11px] font-medium capitalize text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  {task.department.replace(/-/g, " ")}
                 </span>
               )}
             </div>
-            <h2 className="mt-2 text-lg font-bold text-zinc-900 dark:text-white leading-tight">
+
+            <h2
+              id="task-drawer-title"
+              dir="auto"
+              className="mt-2.5 text-lg font-bold leading-snug tracking-tight text-zinc-900 dark:text-white"
+            >
               {task.title || "Untitled Task"}
             </h2>
-            {task.projectName && (
-              <p className="mt-1 text-xs text-zinc-500 font-medium flex items-center gap-1">
-                <span>📁</span>
-                <span>{task.projectName}</span>
-              </p>
-            )}
+
+            {/* Permission + Subtask progress summary line */}
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              {canManage ? (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200/80 bg-emerald-50/80 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={1.75}
+                    aria-hidden
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"
+                    />
+                  </svg>
+                  <span>Full Access · لديك صلاحية التعديل</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50/80 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={1.75}
+                    aria-hidden
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"
+                    />
+                  </svg>
+                  <span>View Only · للعرض فقط</span>
+                </span>
+              )}
+
+              {subtasksList.length > 0 && (
+                <span className="inline-flex items-center gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-zinc-600 tabular-nums dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  <span>
+                    {completedSubtasksCount}/{subtasksList.length} subtasks
+                  </span>
+                  <span className="h-1.5 w-10 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
+                    <span
+                      className={`block h-full rounded-full transition-all duration-300 ${
+                        subtasksPercent === 100 ? "bg-emerald-500" : "bg-red-500"
+                      }`}
+                      style={{ width: `${subtasksPercent}%` }}
+                    />
+                  </span>
+                  <span>{subtasksPercent}%</span>
+                </span>
+              )}
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
+
+          {/* Right Header Controls */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {task.projectId && onOpenProjectChat && (
+              <button
+                type="button"
+                onClick={() => onOpenProjectChat(task.projectId!)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-red-800 dark:hover:bg-red-950/40 cursor-pointer"
+                title="Open Project Group Chat"
+              >
+                <svg
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={1.75}
+                  aria-hidden
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z"
+                  />
+                </svg>
+                <span className="hidden sm:inline">Project Chat</span>
+              </button>
+            )}
+
             {canManage && onEditTask && (
               <button
                 type="button"
                 onClick={() => onEditTask(task)}
-                className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 hover:text-red-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 transition-colors flex items-center gap-1 cursor-pointer"
-                title="Edit / Reassign Task"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
+                title="Edit or Reassign Task"
               >
-                <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                <svg
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={1.75}
+                  aria-hidden
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487zm0 0L19.5 7.125"
+                  />
                 </svg>
-                <span>Edit / Reassign</span>
+                <span className="hidden sm:inline">Edit</span>
               </button>
             )}
+
             <button
               type="button"
               onClick={(e) => {
@@ -470,52 +660,76 @@ export default function TaskDetailDrawer({
                 onClose();
               }}
               aria-label="Close drawer"
-              className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-200 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+              className="rounded-xl p-2 text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
             >
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <svg
+                className="h-5 w-5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1.75}
+                aria-hidden
+              >
                 <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
           </div>
-        </div>
+        </header>
 
         {/* Workflow Progress Stepper */}
-        <div className="border-b border-zinc-200 bg-white px-6 py-3.5 dark:border-zinc-800 dark:bg-zinc-900">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Workflow Phase</p>
+        <div className="border-b border-zinc-200/80 bg-white px-6 py-3.5 dark:border-zinc-800 dark:bg-zinc-950">
           <div className="flex items-center justify-between">
-            {[
-              { id: "assigned", label: "Assigned" },
-              { id: "in-progress", label: "In Progress" },
-              { id: "pending-approval", label: "In Review" },
-              { id: "completed", label: "Completed" },
-            ].map((step, idx) => {
-              const order = ["assigned", "in-progress", "pending-approval", "completed"];
-              const currentIdx = order.indexOf(task.status ?? "assigned");
-              const isPast = idx < currentIdx;
-              const isCurrent = idx === currentIdx;
+            {WORKFLOW_STEPS.map((step, idx) => {
+              const isPast = idx < currentStepIdx;
+              const isCurrent = idx === currentStepIdx;
 
               return (
-                <div key={step.id} className="flex items-center flex-1 last:flex-none">
-                  <div className="flex flex-col items-center">
+                <div key={step.id} className="flex flex-1 items-center last:flex-none">
+                  <div className="flex items-center gap-2">
                     <div
-                      className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold transition-all ${
+                      className={`flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums transition-all ${
                         isPast
                           ? "bg-emerald-600 text-white"
                           : isCurrent
-                          ? "bg-red-600 text-white ring-4 ring-red-100 dark:ring-red-950"
-                          : "border border-zinc-300 bg-zinc-100 text-zinc-400 dark:border-zinc-700 dark:bg-zinc-800"
+                            ? "bg-red-600 text-white ring-4 ring-red-100 dark:ring-red-950/80"
+                            : "border border-zinc-200 bg-zinc-50 text-zinc-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-500"
                       }`}
                     >
-                      {isPast ? "✓" : idx + 1}
+                      {isPast ? (
+                        <svg
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2.2}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M4.5 12.75l6 6 9-13.5"
+                          />
+                        </svg>
+                      ) : (
+                        idx + 1
+                      )}
                     </div>
-                    <span className={`mt-1 text-[10px] font-semibold ${isCurrent ? "text-zinc-900 dark:text-white" : "text-zinc-400"}`}>
+                    <span
+                      className={`hidden text-[11px] font-semibold sm:inline ${
+                        isCurrent
+                          ? "text-zinc-900 dark:text-white"
+                          : isPast
+                            ? "text-zinc-600 dark:text-zinc-300"
+                            : "text-zinc-400 dark:text-zinc-500"
+                      }`}
+                    >
                       {step.label}
                     </span>
                   </div>
-                  {idx < 3 && (
+                  {idx < WORKFLOW_STEPS.length - 1 && (
                     <div
-                      className={`h-0.5 flex-1 mx-2 ${
-                        idx < currentIdx ? "bg-emerald-600" : "bg-zinc-200 dark:bg-zinc-800"
+                      className={`mx-2.5 h-0.5 flex-1 rounded-full ${
+                        idx < currentStepIdx ? "bg-emerald-500" : "bg-zinc-200 dark:bg-zinc-800"
                       }`}
                     />
                   )}
@@ -525,78 +739,162 @@ export default function TaskDetailDrawer({
           </div>
         </div>
 
-        {/* Tab Toggle */}
-        <div className="flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-6">
+        {/* Accessible Tabs (modern-web-guidance: tabs) */}
+        <div
+          role="tablist"
+          aria-label="Task drawer sections"
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              e.preventDefault();
+              const next = activeTab === "details" ? "chat" : "details";
+              setActiveTab(next);
+              (next === "details" ? detailsTabRef : chatTabRef).current?.focus();
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              setActiveTab("details");
+              detailsTabRef.current?.focus();
+            } else if (e.key === "End") {
+              e.preventDefault();
+              setActiveTab("chat");
+              chatTabRef.current?.focus();
+            }
+          }}
+          className="flex items-center gap-4 border-b border-zinc-200/80 bg-white px-6 dark:border-zinc-800 dark:bg-zinc-950"
+        >
           <button
+            ref={detailsTabRef}
+            id="task-drawer-tab-details"
             type="button"
+            role="tab"
+            aria-selected={activeTab === "details"}
+            aria-controls="task-drawer-panel-details"
+            tabIndex={activeTab === "details" ? 0 : -1}
             onClick={() => setActiveTab("details")}
-            className={`border-b-2 py-3 text-xs font-semibold transition-colors cursor-pointer mr-6 ${
+            className={`mft-tab-btn py-3 text-xs font-semibold cursor-pointer ${
               activeTab === "details"
-                ? "border-red-600 text-red-600"
-                : "border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                ? "text-zinc-900 dark:text-white"
+                : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
             }`}
           >
             Directive Details
           </button>
           <button
+            ref={chatTabRef}
+            id="task-drawer-tab-chat"
             type="button"
+            role="tab"
+            aria-selected={activeTab === "chat"}
+            aria-controls="task-drawer-panel-chat"
+            tabIndex={activeTab === "chat" ? 0 : -1}
             onClick={() => setActiveTab("chat")}
-            className={`border-b-2 py-3 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+            className={`mft-tab-btn inline-flex items-center gap-1.5 py-3 text-xs font-semibold cursor-pointer ${
               activeTab === "chat"
-                ? "border-red-600 text-red-600"
-                : "border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
+                ? "text-zinc-900 dark:text-white"
+                : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
             }`}
           >
             <span>Task Discussion</span>
-            <span className="rounded-full bg-zinc-100 px-1.5 py-0.2 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-              Live
-            </span>
+            {unreadChatCount > 0 ? (
+              <span className="rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white tabular-nums">
+                {unreadChatCount}
+              </span>
+            ) : (
+              <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                Live
+              </span>
+            )}
           </button>
         </div>
 
-        {/* Content body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        {/* Scrollable Body */}
+        <div className="flex-1 space-y-5 overflow-y-auto p-6">
           {activeTab === "details" ? (
-            <div className="space-y-6">
-              {/* Revision / Rejection alert if applicable */}
-              {task.status === "in-progress" && task.rejectionReason && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-900/60 dark:bg-amber-950/40 animate-shake">
+            <div
+              id="task-drawer-panel-details"
+              role="tabpanel"
+              aria-labelledby="task-drawer-tab-details"
+              className="space-y-5"
+            >
+              {/* Revision Alert */}
+              {statusKey === "in-progress" && task.rejectionReason && (
+                <div className="rounded-2xl border border-amber-200/90 bg-amber-50/80 p-4 dark:border-amber-900/60 dark:bg-amber-950/35">
                   <div className="flex items-start gap-3">
-                    <span className="text-xl">⚠️</span>
-                    <div>
-                      <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200 uppercase tracking-wide">
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300">
+                      <svg
+                        className="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={1.75}
+                        aria-hidden
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"
+                        />
+                      </svg>
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h4 className="text-xs font-bold uppercase tracking-wide text-amber-900 dark:text-amber-200">
                         Revision Requested by Admin
                       </h4>
-                      <p className="mt-1 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                      <p
+                        dir="auto"
+                        className="mt-1 text-xs leading-relaxed text-amber-800 dark:text-amber-300"
+                      >
                         {task.rejectionReason}
                       </p>
-                      <p className="mt-2 text-[11px] text-amber-700/80 dark:text-amber-400">
-                        Please update your deliverables and re-submit for approval once corrected.
+                      <p className="mt-1.5 text-[11px] text-amber-700/80 dark:text-amber-400">
+                        Update deliverables and re-submit for review once resolved.
                       </p>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Status Action CTA */}
-              <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-800/50 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="text-xs font-semibold text-zinc-900 dark:text-white">Current Workflow Status</p>
-                  <p className="text-[11px] text-zinc-500">
+              {/* Workflow Status Action Card */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200/85 bg-zinc-50/75 p-4 dark:border-zinc-800 dark:bg-zinc-900/60">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                    Workflow Action
+                  </p>
+                  <p dir="auto" className="mt-0.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
                     {!canManage
-                      ? "🔒 وضع العرض فقط — يمكنك مشاهدة تفاصيل التاسك، ولا يمكنك التعديل عليها إلا بعد تعيينك عليها من أحد المعينين أو الأدمن أو الأكونت مانجر."
-                      : task.status === "assigned"
-                        ? "Task is assigned. Click start to begin."
-                        : task.status === "in-progress"
-                          ? "You or your team are actively working on this task."
-                          : task.status === "pending-approval"
-                            ? "Submitted to admin for review. Need to make adjustments? Click Undo Submission."
-                            : "Task is approved and marked complete."}
+                      ? "وضع العرض فقط — يمكنك مشاهدة تفاصيل التاسك، ولا يمكنك التعديل عليها إلا بعد تعيينك من أحد المعينين أو الأدمن أو الأكونت مانجر."
+                      : statusKey === "assigned"
+                        ? isUnassigned
+                          ? "This directive is currently unassigned."
+                          : "Ready to start. Click Start Task to begin tracking progress."
+                        : statusKey === "in-progress"
+                          ? "Actively in progress. Submit for review when deliverables are ready."
+                          : statusKey === "pending-approval"
+                            ? "Submitted for admin review. Need more edits? Use Undo Submission."
+                            : "Approved and completed."}
                   </p>
                 </div>
+
                 {canManage ? (
-                  <div className="flex gap-2">
-                    {task.status === "assigned" && !isUnassigned && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {statusKey === "assigned" && isUnassigned && onClaimTask && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={async () => {
+                          setActionBusy(true);
+                          try {
+                            await onClaimTask(task.id);
+                          } finally {
+                            setActionBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white transition-all hover:bg-zinc-800 active:scale-[0.98] disabled:opacity-60 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
+                      >
+                        Claim &amp; Start
+                      </button>
+                    )}
+
+                    {statusKey === "assigned" && !isUnassigned && (
                       <button
                         type="button"
                         disabled={actionBusy}
@@ -608,17 +906,27 @@ export default function TaskDetailDrawer({
                             setActionBusy(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.98] transition-all cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-all hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-60 cursor-pointer"
                       >
-                        <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        <svg
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.985V5.653z"
+                          />
                         </svg>
-                        Start Task
+                        <span>Start Task</span>
                       </button>
                     )}
 
-                    {task.status === "in-progress" && (
+                    {statusKey === "in-progress" && (
                       <button
                         type="button"
                         disabled={actionBusy}
@@ -630,20 +938,31 @@ export default function TaskDetailDrawer({
                             setActionBusy(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-amber-700 active:scale-[0.98] transition-all cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-all hover:bg-violet-700 active:scale-[0.98] disabled:opacity-60 cursor-pointer"
                       >
-                        <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        <svg
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                          />
                         </svg>
-                        Submit for Approval
+                        <span>Submit for Review</span>
                       </button>
                     )}
 
-                    {task.status === "pending-approval" && (
+                    {statusKey === "pending-approval" && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-violet-300 bg-violet-50 px-3.5 py-1.5 text-xs font-semibold text-violet-700 dark:border-violet-800 dark:bg-violet-950/60 dark:text-violet-300">
-                          <span className="h-2 w-2 rounded-full bg-violet-500 animate-ping" />
-                          In Admin Review
+                        <span className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-300">
+                          <span className="h-2 w-2 rounded-full bg-violet-500 animate-pulse" />
+                          In Review
                         </span>
                         {onUndoSubmission && (
                           <button
@@ -657,11 +976,22 @@ export default function TaskDetailDrawer({
                                 setActionBusy(false);
                               }
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg border-2 border-zinc-900 bg-white px-3.5 py-1.5 text-xs font-bold text-zinc-900 shadow-[2px_2px_0px_0px_#09090b] hover:bg-zinc-100 active:translate-x-0.5 active:translate-y-0.5 transition-all cursor-pointer dark:border-zinc-700 dark:bg-zinc-800 dark:text-white dark:shadow-[2px_2px_0px_0px_#000] disabled:opacity-60"
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-800 shadow-xs transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 cursor-pointer"
                             title="Undo submission and return task to In Progress"
                           >
-                            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                              <path strokeLinecap="round" strokeLinejoin="round" d="M3 10h10a5 5 0 015 5v2m-15-7l4-4m-4 4l4 4" />
+                            <svg
+                              className="h-3.5 w-3.5"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              strokeWidth={1.75}
+                              aria-hidden
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M9 15L3 9m0 0l6-6M3 9h12a6 6 0 010 12h-3"
+                              />
                             </svg>
                             <span>Undo Submission</span>
                           </button>
@@ -669,61 +999,521 @@ export default function TaskDetailDrawer({
                       </div>
                     )}
 
-                    {task.status === "completed" && (
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                        <span>✅</span> Approved &amp; Done
+                    {statusKey === "completed" && (
+                      <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                        <svg
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M4.5 12.75l6 6 9-13.5"
+                          />
+                        </svg>
+                        <span>Approved &amp; Done</span>
                       </span>
                     )}
                   </div>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                    🔒 للعرض فقط (غير معين)
+                  <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300">
+                    <svg
+                      className="h-3.5 w-3.5"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                      strokeWidth={1.75}
+                      aria-hidden
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"
+                      />
+                    </svg>
+                    <span>للعرض فقط</span>
                   </span>
                 )}
               </div>
 
-              {/* ── Task Access & Assignees Manager ── */}
-              <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-800/80 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Meta Grid */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-2xl border border-zinc-200/80 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
+                  <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Start Date
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-zinc-900 tabular-nums dark:text-white">
+                    {start.formatted}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-zinc-200/80 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
+                  <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Deadline
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-zinc-900 tabular-nums dark:text-white">
+                    {dueFormatted}
+                  </p>
+                  {due.hasDue && (
+                    <span
+                      className={`mt-1 inline-block rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                        due.tone === "overdue"
+                          ? "bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                          : due.tone === "today"
+                            ? "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                            : due.tone === "completed"
+                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                      }`}
+                    >
+                      {due.badgeLabel}
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-zinc-200/80 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
+                  <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Assigned To
+                  </p>
+                  <p
+                    className="mt-1 truncate text-xs font-semibold text-zinc-900 dark:text-white"
+                    title={assigneeDisplay}
+                  >
+                    {isUnassigned ? (
+                      <span className="text-amber-600 dark:text-amber-400">Unassigned</span>
+                    ) : (
+                      assigneeDisplay
+                    )}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-zinc-200/80 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900">
+                  <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Assigned By
+                  </p>
+                  <p className="mt-1 truncate text-xs font-semibold text-zinc-900 dark:text-white">
+                    {String(
+                      task.createdByName || (task.createdBy === uid ? "You" : "Administration"),
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {/* Subtasks / Checklist Section */}
+              <section className="space-y-3.5 rounded-2xl border border-zinc-200/85 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm">🔑</span>
-                    <div>
-                      <h3 className="text-xs font-bold text-zinc-900 dark:text-white">
-                        صلاحيات الوصول والمشاركين في التاسك (Task Access &amp; Assignees)
-                      </h3>
-                      <p className="text-[11px] text-zinc-500">
-                        {canManage
-                          ? "بصفتك معيناً على هذه المهمة (أو أدمن / أكونت مانجر)، يمكنك إضافة زملائك لمنحهم صلاحية التعديل والعمل عليها."
-                          : "الأشخاص المذكورون أدناه (أو الأدمن أو الأكونت مانجر) هم فقط من يملكون صلاحية التعديل أو إضافتك للتاسك."}
-                      </p>
+                    <svg
+                      className="h-4 w-4 text-zinc-500 dark:text-zinc-400"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                      strokeWidth={1.75}
+                      aria-hidden
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                      />
+                    </svg>
+                    <h3 className="text-xs font-bold tracking-tight text-zinc-900 dark:text-white">
+                      Checklist &amp; Subtasks
+                    </h3>
+                  </div>
+                  {subtasksList.length > 0 && (
+                    <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-700 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
+                      {completedSubtasksCount}/{subtasksList.length} · {subtasksPercent}%
+                    </span>
+                  )}
+                </div>
+
+                {subtasksList.length > 0 && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                    <div
+                      style={{ width: `${subtasksPercent}%` }}
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        subtasksPercent === 100 ? "bg-emerald-500" : "bg-red-500"
+                      }`}
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  {subtasksList.map((item) => {
+                    const isEditing = editingSubtaskId === item.id;
+                    if (isEditing) {
+                      return (
+                        <div
+                          key={item.id}
+                          className="space-y-2 rounded-xl border border-red-400 bg-white p-3 shadow-xs dark:border-red-500/70 dark:bg-zinc-950"
+                        >
+                          <input
+                            type="text"
+                            dir="auto"
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                            placeholder="Subtask title (required)"
+                            className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+                            autoFocus
+                          />
+                          <input
+                            type="text"
+                            dir="auto"
+                            value={editDesc}
+                            onChange={(e) => setEditDesc(e.target.value)}
+                            placeholder="Description or notes (optional)"
+                            className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                          />
+                          <input
+                            type="text"
+                            value={editLink}
+                            onChange={(e) => setEditLink(e.target.value)}
+                            placeholder="Link URL (e.g. figma.com/... or PR link, optional)"
+                            className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-sky-600 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-sky-400"
+                          />
+                          <div className="flex justify-end gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={handleCancelEditSubtask}
+                              className="rounded-lg border border-zinc-200 px-2.5 py-1 text-[11px] font-semibold text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleSaveEditSubtask}
+                              disabled={!editTitle.trim() || subtasksBusy}
+                              className="rounded-lg bg-red-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={item.id}
+                        className={`group rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 transition-colors dark:border-zinc-800 dark:bg-zinc-950/60 ${
+                          item.completed
+                            ? "opacity-75"
+                            : "hover:border-zinc-300 dark:hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2.5">
+                          <label
+                            className={`flex min-w-0 flex-1 items-start gap-2.5 select-none ${
+                              canManage ? "cursor-pointer" : "cursor-default"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={item.completed}
+                              disabled={!canManage}
+                              onChange={() => void handleToggleSubtask(item.id)}
+                              className={`mt-0.5 h-4 w-4 shrink-0 rounded accent-emerald-600 ${
+                                canManage ? "cursor-pointer" : "cursor-not-allowed opacity-60"
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <span
+                                dir="auto"
+                                className={`block break-words text-xs font-medium leading-snug ${
+                                  item.completed
+                                    ? "line-through text-zinc-400 dark:text-zinc-500"
+                                    : "text-zinc-800 dark:text-zinc-100"
+                                }`}
+                              >
+                                {item.title}
+                              </span>
+                              {item.description && (
+                                <div
+                                  dir="auto"
+                                  className={`mt-0.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed ${
+                                    item.completed
+                                      ? "line-through text-zinc-400 dark:text-zinc-500"
+                                      : "text-zinc-500 dark:text-zinc-400"
+                                  }`}
+                                >
+                                  <LinkifiedText text={item.description} />
+                                </div>
+                              )}
+                              {item.link && (
+                                <div className="mt-1.5">
+                                  <a
+                                    href={formatExternalUrl(item.link)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300"
+                                    title={item.link}
+                                  >
+                                    <svg
+                                      className="h-3 w-3 shrink-0"
+                                      fill="none"
+                                      viewBox="0 0 24 24"
+                                      stroke="currentColor"
+                                      strokeWidth={1.75}
+                                      aria-hidden
+                                    >
+                                      <path
+                                        strokeLinecap="round"
+                                        strokeLinejoin="round"
+                                        d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"
+                                      />
+                                    </svg>
+                                    <span className="truncate">
+                                      {item.link.replace(/^https?:\/\//i, "")}
+                                    </span>
+                                  </a>
+                                </div>
+                              )}
+                            </div>
+                          </label>
+
+                          {canManage && (
+                            <div className="flex shrink-0 items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditSubtask(item)}
+                                className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-zinc-200/80 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                                title="Edit subtask"
+                              >
+                                <svg
+                                  className="h-3.5 w-3.5"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth={1.75}
+                                  aria-hidden
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487z"
+                                  />
+                                </svg>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteSubtask(item.id)}
+                                className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 cursor-pointer"
+                                title="Delete subtask"
+                              >
+                                <svg
+                                  className="h-3.5 w-3.5"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth={1.75}
+                                  aria-hidden
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M6 18L18 6M6 6l12 12"
+                                  />
+                                </svg>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {subtasksList.length === 0 && (
+                    <p className="py-1 text-xs text-zinc-400 dark:text-zinc-500">
+                      {canManage ? "No checklist items yet. Add one below." : "No checklist items."}
+                    </p>
+                  )}
+                </div>
+
+                {canManage && (
+                  <form
+                    onSubmit={handleAddSubtask}
+                    className="space-y-2 rounded-xl border border-zinc-200/85 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/60"
+                  >
+                    <input
+                      dir="auto"
+                      value={newSubtaskTitle}
+                      onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                      placeholder="+ Subtask title (required)…"
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+                    />
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        dir="auto"
+                        value={newSubtaskDesc}
+                        onChange={(e) => setNewSubtaskDesc(e.target.value)}
+                        placeholder="Notes or criteria (optional)…"
+                        className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                      />
+                      <input
+                        type="text"
+                        value={newSubtaskLink}
+                        onChange={(e) => setNewSubtaskLink(e.target.value)}
+                        placeholder="Link URL (figma, PR, doc, optional)…"
+                        className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                      />
                     </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={!newSubtaskTitle.trim() || subtasksBusy}
+                        className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
+                      >
+                        <svg
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M12 4.5v15m7.5-7.5h-15"
+                          />
+                        </svg>
+                        <span>Add Subtask</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </section>
+
+              {/* Task Directives / Description */}
+              <section className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  Task Directives
+                </h3>
+                <div
+                  dir="auto"
+                  className="whitespace-pre-wrap rounded-2xl border border-zinc-200/80 bg-zinc-50/70 p-4 text-sm leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200"
+                >
+                  <LinkifiedText text={task.description} placeholder="No description provided." />
+                </div>
+              </section>
+
+              {/* Attachment Preview */}
+              {task.photo && (
+                <section className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Attachment Preview
+                  </h3>
+                  <button
+                    type="button"
+                    className="group relative block max-w-sm overflow-hidden rounded-2xl border border-zinc-200/85 bg-zinc-100 text-left dark:border-zinc-800 dark:bg-zinc-900 cursor-pointer"
+                    onClick={() => setLightboxPhoto(String(task.photo))}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={String(task.photo)}
+                      alt="Task attachment"
+                      className="max-h-60 w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                    />
+                    <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/40 opacity-0 transition-opacity group-hover:opacity-100">
+                      <span className="rounded-xl bg-white/95 px-3 py-1.5 text-xs font-semibold text-zinc-900 shadow-sm">
+                        Click to expand
+                      </span>
+                    </div>
+                  </button>
+                </section>
+              )}
+
+              {/* Task Access & Assignees Manager */}
+              <section className="space-y-3 rounded-2xl border border-zinc-200/85 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex items-start gap-2.5">
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                    <svg
+                      className="h-4 w-4"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                      strokeWidth={1.75}
+                      aria-hidden
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z"
+                      />
+                    </svg>
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-xs font-bold text-zinc-900 dark:text-white">
+                      Task Access &amp; Assignees · صلاحيات الوصول والمشاركين
+                    </h3>
+                    <p dir="auto" className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      {canManage
+                        ? "بصفتك معيناً على هذه المهمة (أو أدمن / أكونت مانجر)، يمكنك إضافة زملائك لمنحهم صلاحية التعديل والعمل عليها."
+                        : "الأشخاص المذكورون أدناه (أو الأدمن أو الأكونت مانجر) هم فقط من يملكون صلاحية التعديل أو إضافتك للتاسك."}
+                    </p>
                   </div>
                 </div>
 
-                {/* Current Assignees Chips */}
                 <div className="flex flex-wrap items-center gap-2">
                   {assigneeIds.length === 0 ? (
-                    <span className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:bg-amber-950/50 dark:border-amber-900 dark:text-amber-300">
+                    <span className="rounded-lg border border-amber-200/80 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
                       لا يوجد موظفون معينون حالياً ({assigneeDisplay})
                     </span>
                   ) : (
                     assigneeIds.map((wId) => (
                       <span
                         key={wId}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200/85 bg-zinc-50 px-2.5 py-1 text-xs font-semibold text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
                       >
-                        <span>👤 {getWorkerLabel(wId)}</span>
+                        <svg
+                          className="h-3.5 w-3.5 text-zinc-400"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={1.75}
+                          aria-hidden
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z"
+                          />
+                        </svg>
+                        <span>{getWorkerLabel(wId)}</span>
                         {canManage && assigneeIds.length > 1 && (
                           <button
                             type="button"
                             disabled={accessBusy}
                             onClick={() =>
-                              void handleUpdateAccessAssignees(assigneeIds.filter((id) => id !== wId))
+                              void handleUpdateAccessAssignees(
+                                assigneeIds.filter((id) => id !== wId),
+                              )
                             }
-                            className="ml-1 rounded text-zinc-400 hover:text-red-600 cursor-pointer font-bold"
+                            aria-label={`Remove ${getWorkerLabel(wId)}`}
+                            className="ml-0.5 rounded p-0.5 text-zinc-400 transition-colors hover:text-red-600 cursor-pointer"
                             title="إزالة الصلاحية من هذا الموظف"
                           >
-                            &times;
+                            <svg
+                              className="h-3 w-3"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              strokeWidth={2}
+                              aria-hidden
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M6 18L18 6M6 6l12 12"
+                              />
+                            </svg>
                           </button>
                         )}
                       </span>
@@ -731,15 +1521,16 @@ export default function TaskDetailDrawer({
                   )}
                 </div>
 
-                {/* Quick Grant Access Picker (only for Assigned Workers / Admin / Account Manager) */}
                 {canManage && availableWorkersToAdd.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-700/60">
+                  <div className="flex flex-wrap items-center gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
                     <select
                       value={selectedNewWorkerId}
                       onChange={(e) => setSelectedNewWorkerId(e.target.value)}
-                      className="flex-1 min-w-[200px] rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs text-zinc-900 dark:text-white focus:border-red-500 focus:outline-none"
+                      className="min-w-[200px] flex-1 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-white"
                     >
-                      <option value="">+ اختر موظفاً لمنحه صلاحية التعديل على التاسك (Assign)…</option>
+                      <option value="">
+                        + اختر موظفاً لمنحه صلاحية التعديل على التاسك (Assign)…
+                      </option>
                       {availableWorkersToAdd.map((w) => (
                         <option key={w.id} value={w.id}>
                           {w.firstName} {w.lastName} {w.role ? `(${w.role})` : ""}
@@ -754,304 +1545,21 @@ export default function TaskDetailDrawer({
                         const next = Array.from(new Set([...assigneeIds, selectedNewWorkerId]));
                         void handleUpdateAccessAssignees(next, selectedNewWorkerId);
                       }}
-                      className="rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer transition-colors"
+                      className="rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 cursor-pointer"
                     >
                       {accessBusy ? "جاري الإضافة…" : "+ منح صلاحية وتعيين"}
                     </button>
                   </div>
                 )}
-              </div>
-
-              {/* Start Date, Deadline & Meta Grid */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">Start Date</p>
-                  <p className="mt-1 text-sm font-semibold text-zinc-900 dark:text-white">{start.formatted}</p>
-                  {start.hasStart && (
-                    <span className="mt-1 inline-block rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/60 dark:text-sky-400">
-                      Scheduled
-                    </span>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">Deadline</p>
-                  <p className="mt-1 text-sm font-semibold text-zinc-900 dark:text-white">{due.formatted}</p>
-                  {due.label && (
-                    <span
-                      className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                        due.isOverdue
-                          ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-400"
-                          : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400"
-                      }`}
-                    >
-                      {due.label}
-                    </span>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">Priority</p>
-                  <p className="mt-1 text-sm font-semibold capitalize text-zinc-900 dark:text-white">{pr.label}</p>
-                </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">Assigned To</p>
-                  <p className="mt-1 text-sm font-semibold text-zinc-900 dark:text-white truncate" title={assigneeDisplay}>
-                    {isUnassigned ? (
-                      <span className="text-amber-600 dark:text-amber-400 font-medium">Unassigned (Open)</span>
-                    ) : (
-                      assigneeDisplay
-                    )}
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-800">
-                  <p className="text-[11px] font-medium text-zinc-500">Assigned By</p>
-                  <p className="mt-1 text-sm font-semibold text-zinc-900 dark:text-white truncate">
-                    {String(task.createdByName || (task.createdBy === uid ? "You" : "Administration"))}
-                  </p>
-                </div>
-              </div>
-
-              {/* Subtasks / Directive Checklist Section */}
-              <div className="rounded-xl border border-zinc-200 bg-white p-4.5 dark:border-zinc-800 dark:bg-zinc-800/80 space-y-3.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm">☑</span>
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-white">
-                      Checklist &amp; Subtasks
-                    </h3>
-                    {subtasksList.length > 0 && (
-                      <span className="text-[10px] font-mono font-bold text-zinc-600 bg-zinc-100 dark:bg-zinc-700 dark:text-zinc-300 px-2 py-0.5 rounded-full">
-                        {completedSubtasksCount}/{subtasksList.length} ({subtasksPercent}%)
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Progress bar */}
-                {subtasksList.length > 0 && (
-                  <div className="h-1.5 w-full bg-zinc-100 dark:bg-zinc-700 rounded-full overflow-hidden">
-                    <div
-                      style={{ width: `${subtasksPercent}%` }}
-                      className="h-full bg-emerald-500 transition-all duration-300"
-                    />
-                  </div>
-                )}
-
-                {/* Subtasks List */}
-                <div className="space-y-2">
-                  {subtasksList.map((st) => {
-                    const isEditing = editingSubtaskId === st.id;
-                    if (isEditing) {
-                      return (
-                        <div
-                          key={st.id}
-                          className="p-3 bg-white dark:bg-zinc-900 border-2 border-red-500 rounded-lg space-y-2 shadow-xs"
-                        >
-                          <input
-                            type="text"
-                            value={editTitle}
-                            onChange={(e) => setEditTitle(e.target.value)}
-                            placeholder="Subtask title (required)"
-                            className="w-full text-xs px-2.5 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white focus:outline-none focus:border-red-500"
-                            autoFocus
-                          />
-                          <input
-                            type="text"
-                            value={editDesc}
-                            onChange={(e) => setEditDesc(e.target.value)}
-                            placeholder="Description or notes (optional)"
-                            className="w-full text-[11px] px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 focus:outline-none focus:border-red-500"
-                          />
-                          <input
-                            type="text"
-                            value={editLink}
-                            onChange={(e) => setEditLink(e.target.value)}
-                            placeholder="Link URL (e.g. figma.com/... or PR link, optional)"
-                            className="w-full text-[11px] px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 focus:outline-none focus:border-red-500"
-                          />
-                          <div className="flex justify-end gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              onClick={handleCancelEditSubtask}
-                              className="text-[10px] font-semibold px-2.5 py-1 rounded border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 cursor-pointer"
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleSaveEditSubtask}
-                              disabled={!editTitle.trim() || subtasksBusy}
-                              className="text-[10px] font-semibold px-3 py-1 rounded bg-red-600 hover:bg-red-700 text-white disabled:opacity-40 cursor-pointer"
-                            >
-                              Save Changes
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    return (
-                      <div
-                        key={st.id}
-                        className={`p-2.5 bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-700/60 rounded-lg transition-colors group ${
-                          st.completed ? "opacity-75" : "hover:border-zinc-300 dark:hover:border-zinc-600"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2.5">
-                          <label className={`flex items-start gap-2.5 flex-1 min-w-0 select-none ${canManage ? "cursor-pointer" : "cursor-default"}`}>
-                            <input
-                              type="checkbox"
-                              checked={st.completed}
-                              disabled={!canManage}
-                              onChange={() => handleToggleSubtask(st.id)}
-                              className={`accent-emerald-600 w-4 h-4 mt-0.5 rounded shrink-0 ${canManage ? "cursor-pointer" : "cursor-not-allowed opacity-60"}`}
-                            />
-                            <div className="flex-1 min-w-0">
-                              <span
-                                className={`text-xs font-medium block break-words transition-all ${
-                                  st.completed ? "line-through text-zinc-400 dark:text-zinc-500" : "text-zinc-800 dark:text-zinc-200"
-                                }`}
-                              >
-                                {st.title}
-                              </span>
-                              {st.description && (
-                                <div
-                                  className={`text-[11px] mt-0.5 whitespace-pre-wrap break-words ${
-                                    st.completed ? "text-zinc-400 dark:text-zinc-500 line-through" : "text-zinc-500 dark:text-zinc-400"
-                                  }`}
-                                >
-                                  <LinkifiedText text={st.description} />
-                                </div>
-                              )}
-                              {st.link && (
-                                <div className="mt-1.5">
-                                  <a
-                                    href={formatExternalUrl(st.link)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-800 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/50 px-2 py-0.5 rounded transition-colors cursor-pointer max-w-full truncate"
-                                    title={st.link}
-                                  >
-                                    <svg className="w-3 h-3 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                                      <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                                    </svg>
-                                    <span className="truncate">{st.link.replace(/^https?:\/\//i, "")}</span>
-                                  </a>
-                                </div>
-                              )}
-                            </div>
-                          </label>
-                          {canManage && (
-                            <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-                              <button
-                                type="button"
-                                onClick={() => handleStartEditSubtask(st)}
-                                className="p-1 text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800 rounded text-xs cursor-pointer transition-colors"
-                                title="Edit subtask"
-                              >
-                                <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                                </svg>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteSubtask(st.id)}
-                                className="p-1 text-zinc-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded text-xs cursor-pointer transition-colors"
-                                title="Delete subtask"
-                              >
-                                <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                                </svg>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {subtasksList.length === 0 && (
-                    <p className="text-xs text-zinc-400 italic py-1">
-                      {canManage ? "No checklist items yet. Add one below." : "No checklist items."}
-                    </p>
-                  )}
-                </div>
-
-                {/* Add Subtask Input Form (Only when user has access) */}
-                {canManage && (
-                  <form onSubmit={handleAddSubtask} className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg p-3 space-y-2">
-                    <input
-                      value={newSubtaskTitle}
-                      onChange={(e) => setNewSubtaskTitle(e.target.value)}
-                      placeholder="+ Subtask title (required)…"
-                      className="w-full rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-xs text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:border-red-500 focus:outline-none"
-                    />
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        value={newSubtaskDesc}
-                        onChange={(e) => setNewSubtaskDesc(e.target.value)}
-                        placeholder="Description / notes (optional)…"
-                        className="rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-[11px] text-zinc-700 dark:text-zinc-300 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={newSubtaskLink}
-                        onChange={(e) => setNewSubtaskLink(e.target.value)}
-                        placeholder="Link URL (e.g. figma.com/..., optional)…"
-                        className="rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-1.5 text-[11px] text-zinc-700 dark:text-zinc-300 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none"
-                      />
-                    </div>
-                    <div className="flex justify-end pt-0.5">
-                      <button
-                        type="submit"
-                        disabled={!newSubtaskTitle.trim() || subtasksBusy}
-                        className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer transition-colors"
-                      >
-                        + Add Subtask
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
-
-              {/* Description */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">Task Directives</h3>
-                <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-sm leading-relaxed text-zinc-800 whitespace-pre-wrap dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-200">
-                  <LinkifiedText text={task.description} placeholder="No description provided." />
-                </div>
-              </div>
-
-              {/* Photo attachment if available */}
-              {task.photo && (
-                <div className="space-y-2">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">Attachment Preview</h3>
-                  <div
-                    className="group relative max-w-xs cursor-pointer overflow-hidden rounded-xl border border-zinc-200 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-800"
-                    onClick={() => setLightboxPhoto(String(task.photo))}
-                  >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={String(task.photo)}
-                      alt="Task attachment"
-                      className="max-h-60 w-full object-cover transition-transform group-hover:scale-105"
-                    />
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
-                      <span className="rounded-lg bg-white/90 px-3 py-1.5 text-xs font-semibold text-zinc-900 shadow">
-                        Click to expand
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
+              </section>
             </div>
           ) : (
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
+            <div
+              id="task-drawer-panel-chat"
+              role="tabpanel"
+              aria-labelledby="task-drawer-tab-chat"
+              className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+            >
               <TaskChat
                 db={db}
                 taskId={task.id}
@@ -1066,21 +1574,35 @@ export default function TaskDetailDrawer({
         </div>
 
         {/* Footer */}
-        <div className="border-t border-zinc-200 p-4 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 flex items-center justify-between">
+        <footer className="flex items-center justify-between border-t border-zinc-200/85 bg-zinc-50/75 px-6 py-3.5 dark:border-zinc-800 dark:bg-zinc-900/70">
           <button
             type="button"
             onClick={() => setActiveTab(activeTab === "details" ? "chat" : "details")}
-            className="text-xs font-semibold text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white transition-colors cursor-pointer flex items-center gap-1.5"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white cursor-pointer"
           >
-            <span>💬</span>
-            <span>{activeTab === "details" ? "Open Chat" : "Back to Details"}</span>
+            <svg
+              className="h-4 w-4"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={1.75}
+              aria-hidden
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z"
+              />
+            </svg>
+            <span>{activeTab === "details" ? "Open Discussion" : "Back to Details"}</span>
           </button>
+
           <div className="flex items-center gap-2">
             {canManage && onEditTask && (
               <button
                 type="button"
                 onClick={() => onEditTask(task)}
-                className="rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+                className="rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
               >
                 Edit / Reassign
               </button>
@@ -1092,37 +1614,63 @@ export default function TaskDetailDrawer({
                 e.stopPropagation();
                 onClose();
               }}
-              className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 transition-colors cursor-pointer"
+              className="rounded-xl bg-zinc-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
             >
               Done
             </button>
           </div>
-        </div>
+        </footer>
       </div>
 
-      {/* Lightbox Modal */}
-      {lightboxPhoto && (
-        <div
-          className="fixed inset-0 z-60 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm animate-fade-in"
-          onClick={() => setLightboxPhoto(null)}
-        >
-          <div className="relative max-w-4xl max-h-[90vh]">
+      {/* Native <dialog> Attachment Lightbox (modern-web-guidance: dialog) */}
+      <dialog
+        ref={lightboxDialogRef}
+        aria-label="Attachment image preview"
+        onCancel={(e) => {
+          e.preventDefault();
+          setLightboxPhoto(null);
+        }}
+        onClick={(e) => {
+          const dialog = lightboxDialogRef.current;
+          if (!dialog || e.target !== dialog || (e.clientX === 0 && e.clientY === 0)) return;
+          const rect = dialog.getBoundingClientRect();
+          const outside =
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom;
+          if (outside) setLightboxPhoto(null);
+        }}
+        className="m-auto max-h-[92vh] max-w-4xl overflow-visible rounded-2xl bg-transparent p-0 backdrop:bg-zinc-950/80 backdrop:backdrop-blur-sm overscroll-contain"
+      >
+        {lightboxPhoto && (
+          <div className="relative">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={lightboxPhoto}
               alt="Enlarged attachment"
-              className="max-h-[85vh] max-w-full rounded-xl object-contain shadow-2xl"
+              className="max-h-[85vh] max-w-full rounded-2xl object-contain shadow-2xl"
             />
             <button
               type="button"
               onClick={() => setLightboxPhoto(null)}
-              className="absolute -top-3 -right-3 rounded-full bg-white p-2 text-zinc-900 shadow-lg hover:bg-zinc-100 dark:bg-zinc-800 dark:text-white"
+              aria-label="Close image preview"
+              className="absolute -top-3 -right-3 flex h-9 w-9 items-center justify-center rounded-full border border-zinc-200 bg-white text-zinc-900 shadow-lg transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-white dark:hover:bg-zinc-800 cursor-pointer"
             >
-              ✕
+              <svg
+                className="h-4 w-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
             </button>
           </div>
-        </div>
-      )}
+        )}
+      </dialog>
     </>
   );
 }

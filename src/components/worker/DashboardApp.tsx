@@ -82,6 +82,7 @@ import {
   type AutoClockOutReason,
 } from "@/lib/worker/shiftLifecycle";
 import { getTaskAssigneeIds, type TaskRow } from "@/lib/worker/tasks";
+import { taskDateToCairoYmd } from "@/lib/worker/taskFilters";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import TasksPanel from "./TasksPanel";
 import ActiveCheckInModal from "./ActiveCheckInModal";
@@ -129,6 +130,9 @@ import ExpensesPanel from "./ExpensesPanel";
 import PwaPushBanner from "./PwaPushBanner";
 import WorkerAiAssistant from "./WorkerAiAssistant";
 import WorkerNotificationCenter from "./WorkerNotificationCenter";
+import WorkerTodayHero from "./WorkerTodayHero";
+import WorkerCommandPalette, { type CommandPaletteProject } from "./WorkerCommandPalette";
+import WorkerWeeklyHoursCard from "./WorkerWeeklyHoursCard";
 import { notifyAdmins } from "@/lib/worker/adminNotifications";
 import { sendWebPushToWorkers, showBackgroundNotification } from "@/lib/worker/webPush";
 
@@ -327,8 +331,27 @@ export default function DashboardApp() {
   const [overtimeSubmitting, setOvertimeSubmitting] = useState(false);
   const [isProactiveOvertimeOpen, setIsProactiveOvertimeOpen] = useState(false);
   const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notifSettingsSignal, setNotifSettingsSignal] = useState(0);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
+  const [tasksExternalFilter, setTasksExternalFilter] = useState<{
+    seq: number;
+    projectId?: string | null;
+    status?: "all" | "assigned" | "in-progress" | "pending-approval" | "completed" | null;
+    priority?: "all" | "urgent" | "high" | "medium" | "low" | null;
+    due?: "all" | "overdue" | "today" | "week" | "none" | null;
+    scope?: "all" | "assigned-me" | "created-me" | null;
+    groupByProject?: boolean | null;
+    resetOthers?: boolean;
+  } | null>(null);
+  const desktopTabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({
+    tasks: null,
+    time: null,
+    alerts: null,
+    exceptions: null,
+    expenses: null,
+    profile: null,
+  });
   const autoClockOutInFlightRef = useRef(false);
   const notifInFlightRef = useRef<Set<string>>(new Set());
   const [alerts, setAlerts] = useState<AlertRow[]>([]);
@@ -350,8 +373,19 @@ export default function DashboardApp() {
   const [holidays, setHolidays] = useState<HolidayItem[]>([]);
   const [adjustments, setAdjustments] = useState<PayrollAdjustment[]>([]);
   const [exceptionSubmitting, setExceptionSubmitting] = useState(false);
-  const [taskStats, setTaskStats] = useState({ total: 0, completed: 0, pending: 0, review: 0, rate: 0 });
+  const [taskStats, setTaskStats] = useState({
+    total: 0,
+    completed: 0,
+    pending: 0,
+    review: 0,
+    rate: 0,
+    dueToday: 0,
+    overdue: 0,
+    activeProjects: 0,
+  });
   const [myActiveTasks, setMyActiveTasks] = useState<TaskRow[]>([]);
+  const [myAllTasks, setMyAllTasks] = useState<TaskRow[]>([]);
+  const [myProjects, setMyProjects] = useState<CommandPaletteProject[]>([]);
   const [selectedShiftTaskIds, setSelectedShiftTaskIds] = useState<string[]>([]);
   const [shiftTaskNote, setShiftTaskNote] = useState("");
   const [checkInModalOpen, setCheckInModalOpen] = useState(false);
@@ -2597,24 +2631,39 @@ export default function DashboardApp() {
       let pendingCount = 0;
       let completedCount = 0;
       let reviewCount = 0;
+      let dueTodayCount = 0;
+      let overdueCount = 0;
+      const cairoToday = cairoYmd();
       const nextStatus = new Map<string, string>();
       const myDocs = snap.docs.filter((d) => isTaskAssignedToUid(d.data() as Record<string, unknown>));
 
       const activeRows: TaskRow[] = [];
+      const allOwnRows: TaskRow[] = [];
+      const projMap = new Map<string, CommandPaletteProject>();
+
       myDocs.forEach((d) => {
         const data = d.data();
         const s = String(data.status ?? "assigned");
         nextStatus.set(d.id, s);
-        if (s === "assigned" || s === "in-progress") {
+        const projId = typeof data.projectId === "string" && data.projectId.trim() ? data.projectId.trim() : undefined;
+        const projName = typeof data.projectName === "string" && data.projectName.trim() ? data.projectName.trim() : undefined;
+
+        const row: TaskRow = {
+          id: d.id,
+          title: String(data.title ?? "Untitled Task"),
+          description: String(data.description ?? ""),
+          status: s,
+          priority: String(data.priority ?? "medium"),
+          projectId: projId,
+          projectName: projName,
+          dueDate: data.dueDate ?? null,
+        };
+        allOwnRows.push(row);
+
+        const isOpen = s === "assigned" || s === "in-progress";
+        if (isOpen) {
           pendingCount++;
-          activeRows.push({
-            id: d.id,
-            title: String(data.title ?? "Untitled Task"),
-            description: String(data.description ?? ""),
-            status: s,
-            priority: String(data.priority ?? "medium"),
-            projectName: data.projectName ? String(data.projectName) : undefined,
-          });
+          activeRows.push(row);
         }
         if (s === "pending-approval") {
           reviewCount++;
@@ -2622,8 +2671,35 @@ export default function DashboardApp() {
         if (s === "completed") {
           completedCount++;
         }
+
+        // Cairo-timezone dueToday / overdue computation for unfinished tasks (crash-proof for malformed dates & {seconds})
+        if (s !== "completed" && data.dueDate) {
+          const dueYmd = taskDateToCairoYmd(data.dueDate);
+          if (dueYmd) {
+            if (dueYmd === cairoToday) dueTodayCount++;
+            else if (dueYmd < cairoToday) overdueCount++;
+          }
+        }
+
+        if (projId) {
+          const existing = projMap.get(projId) ?? {
+            id: projId,
+            name: projName || "Project",
+            openCount: 0,
+            totalCount: 0,
+          };
+          existing.totalCount++;
+          if (s !== "completed") existing.openCount++;
+          if (projName && existing.name === "Project") existing.name = projName;
+          projMap.set(projId, existing);
+        }
       });
+      const sortedProjects = Array.from(projMap.values()).sort(
+        (a, b) => b.openCount - a.openCount || a.name.localeCompare(b.name),
+      );
       setMyActiveTasks(activeRows);
+      setMyAllTasks(allOwnRows);
+      setMyProjects(sortedProjects);
       setSelectedShiftTaskIds((prev) => {
         if (prev.length > 0) return prev.filter((id) => activeRows.some((r) => r.id === id));
         const inProg = activeRows.filter((r) => r.status === "in-progress").map((r) => r.id);
@@ -2698,12 +2774,16 @@ export default function DashboardApp() {
       isInitialRender = false;
 
       const totalCount = myDocs.length;
+      const activeProjectsCount = sortedProjects.filter((p) => p.openCount > 0).length;
       setTaskStats({
         total: totalCount,
         completed: completedCount,
         pending: pendingCount,
         review: reviewCount,
         rate: totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0,
+        dueToday: dueTodayCount,
+        overdue: overdueCount,
+        activeProjects: activeProjectsCount,
       });
     }, (err) => {
       console.warn("[tasks listener]", err.message);
@@ -2760,6 +2840,55 @@ export default function DashboardApp() {
 
     return () => unsub?.();
   }, [uid, registerUnsub, setTab]);
+
+  /** Global Ctrl/Cmd + K shortcut for the Worker Command Palette */
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const triggerTasksFilter = useCallback(
+    (
+      next: Omit<NonNullable<typeof tasksExternalFilter>, "seq">,
+    ) => {
+      setTab("tasks");
+      setTasksExternalFilter((prev) => ({
+        ...next,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      window.setTimeout(() => {
+        document.getElementById("worker-tasks-workspace")?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      }, 60);
+    },
+    [setTab],
+  );
+
+  const handleDesktopTabKeyDown = useCallback(
+    (e: React.KeyboardEvent, idx: number) => {
+      let nextIdx: number | null = null;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % TABS.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + TABS.length) % TABS.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = TABS.length - 1;
+      if (nextIdx === null) return;
+      e.preventDefault();
+      const targetTab = TABS[nextIdx]!.id;
+      setTab(targetTab);
+      const btn = desktopTabRefs.current[targetTab];
+      btn?.focus();
+      btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    },
+    [setTab],
+  );
 
   const handleNewAdminMessage = useCallback(() => {
     playTerminalBeep();
@@ -3135,6 +3264,27 @@ export default function DashboardApp() {
       : Math.min(100, Math.round((durationMs / Math.max(1, allowedMs)) * 100));
   const firstClockIn = session?.startTime ?? null;
 
+  // Shared 2h check-in cycle & eligibility status (strictly gated: Confirm button ONLY when due <=10m or idle!)
+  const showCheckInStatus = onShift && remainingMs > 15 * 60 * 1000;
+  const baselineCheckInMs =
+    lastCheckInTimeRef.current > 0
+      ? lastCheckInTimeRef.current
+      : (session?.lastActiveCheckAtMs || session?.segmentStart.getTime() || nowServerMs);
+  const elapsedCheckInMs = Math.max(0, nowServerMs - baselineCheckInMs);
+  const msUntilCheckInEnd = Math.max(0, CHECKIN_CYCLE_MS - elapsedCheckInMs);
+  const canConfirmCheckInNow =
+    showCheckInStatus &&
+    (elapsedCheckInMs >= CHECKIN_TRIGGER_MS || isWorkerIdle || session?.presenceStatus === "idle");
+  const openManualCheckInModal = () => {
+    const secs = Math.max(
+      60,
+      Math.min(CHECKIN_EARLY_WINDOW_SECONDS, Math.ceil(msUntilCheckInEnd / 1000)),
+    );
+    checkInModalAutoOpenedRef.current = false;
+    setCheckInSecondsRemaining(secs);
+    setCheckInModalOpen(true);
+  };
+
   // Real-time HR settings & policy evaluation (strictly in Africa/Cairo)
   const todayYmd = todayCairoYmd;
   const todayHoliday = isDateHoliday(todayYmd, holidays);
@@ -3239,65 +3389,87 @@ export default function DashboardApp() {
 
   return (
     <div className="min-h-[100dvh] pb-24 lg:pb-12 bg-[var(--mft-bg)]">
-      {/* ── Top Header Bar ── */}
-      <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/95 backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/95">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      {/* ── Top Header Bar (Obsidian / Linear Studio Glass) ── */}
+      <header className="sticky top-0 z-30 border-b border-zinc-200/85 bg-white/90 backdrop-blur-md dark:border-zinc-800/90 dark:bg-zinc-950/90">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           {/* Logo & Identity */}
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-red-600 font-bold text-white shadow-md shadow-red-900/30">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-red-600 to-rose-700 font-bold text-white shadow-sm shadow-red-600/25">
               M
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-zinc-900 dark:text-white">MFT Monkeys</span>
-                <span className="hidden sm:inline-block rounded-md border border-zinc-200 bg-zinc-100 px-1.5 py-0.2 text-[10px] font-semibold text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                <span className="text-sm font-extrabold tracking-tight text-zinc-950 dark:text-white">
+                  MFT Monkeys
+                </span>
+                <span className="hidden sm:inline-block rounded-md border border-zinc-200/90 bg-zinc-100/80 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-600 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-300">
                   {profile.department || "Operations"}
                 </span>
                 {todayHoliday && (
-                  <span className="hidden md:inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 animate-pulse">
-                    🎉 Holiday: {todayHoliday.name}
+                  <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/60 dark:text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Holiday: {todayHoliday.name}
                   </span>
                 )}
               </div>
-              <p className="text-xs text-zinc-500 font-medium">
+              <p className="truncate text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                 {profile.firstName ? `${profile.firstName} ${profile.lastName ?? ""}` : profile.email}
               </p>
             </div>
           </div>
 
-          {/* Center: Work Session or Browse Mode Pill */}
+          {/* Center: Live Shift Status Pill (or Urgent Due Check-In Quick Action) */}
           {onShift ? (
             <div className="hidden md:flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setTab("time")}
-                title="Open work session"
-                className="flex items-center gap-3 rounded-full border border-emerald-200 bg-emerald-50/80 py-1.5 pl-3.5 pr-4 transition-colors hover:bg-emerald-100/80 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/70 cursor-pointer"
-              >
-                <span className="relative flex h-2.5 w-2.5">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
-                </span>
-                <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                  On shift ·{" "}
-                  <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">{formatSessionDuration(durationMs)}</span>
-                </span>
-                <span className="h-1.5 w-16 overflow-hidden rounded-full bg-emerald-200/70 dark:bg-emerald-900/60" aria-hidden>
-                  <span className="block h-full rounded-full bg-emerald-500 transition-all duration-700" style={{ width: `${shiftPct}%` }} />
-                </span>
-              </button>
+              {canConfirmCheckInNow ? (
+                <button
+                  type="button"
+                  onClick={openManualCheckInModal}
+                  className="inline-flex items-center gap-2 rounded-full border border-red-300 bg-red-50 px-3.5 py-1.5 text-xs font-bold text-red-700 shadow-xs transition-colors hover:bg-red-100 dark:border-red-800 dark:bg-red-950/70 dark:text-red-300 cursor-pointer"
+                >
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-500 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-red-600" />
+                  </span>
+                  <span>2h Check-in Due</span>
+                  <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                    Confirm
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setTab("time")}
+                  title="Open work session"
+                  className="flex items-center gap-3 rounded-full border border-emerald-200/90 bg-emerald-50/80 py-1.5 pl-3.5 pr-4 transition-colors hover:bg-emerald-100/80 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/70 cursor-pointer"
+                >
+                  <span className="relative flex h-2.5 w-2.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                  </span>
+                  <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                    On shift ·{" "}
+                    <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                      {formatSessionDuration(durationMs)}
+                    </span>
+                  </span>
+                  <span className="h-1.5 w-16 overflow-hidden rounded-full bg-emerald-200/70 dark:bg-emerald-900/60" aria-hidden>
+                    <span className="block h-full rounded-full bg-emerald-500 transition-all duration-700" style={{ width: `${shiftPct}%` }} />
+                  </span>
+                </button>
+              )}
             </div>
           ) : todayCompletedSession ? (
             <button
               type="button"
               onClick={() => setTab("time")}
-              className="hidden md:flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/80 py-1.5 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100/80 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
+              className="hidden md:flex items-center gap-2 rounded-full border border-emerald-200/90 bg-emerald-50/80 py-1.5 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100/80 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
             >
               <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-              <span>Shift completed today · {formatHM(durationMs)}</span>
+              <span>Shift completed · <span className="font-mono tabular-nums">{formatHM(durationMs)}</span></span>
             </button>
           ) : (
-            <div className="hidden md:flex items-center gap-2 rounded-full border border-amber-200 bg-amber-50/90 py-1 pl-3 pr-1 dark:border-amber-900/60 dark:bg-amber-950/40">
+            <div className="hidden md:flex items-center gap-2 rounded-full border border-amber-200/90 bg-amber-50/90 py-1 pl-3 pr-1 dark:border-amber-900/60 dark:bg-amber-950/40">
               <span className="inline-flex h-2 w-2 rounded-full bg-amber-500" />
               <span className="text-xs font-medium text-amber-800 dark:text-amber-200">
                 Not clocked in
@@ -3315,13 +3487,13 @@ export default function DashboardApp() {
 
           {/* Right actions */}
           <div className="flex items-center gap-1.5">
-            {/* Quick Clock In on mobile when not on shift and not yet completed today */}
+            {/* Quick Clock In / Shift Status on mobile */}
             {!onShift && !todayCompletedSession && (
               <button
                 type="button"
                 onClick={() => setShowShiftChoiceModal(true)}
                 disabled={shiftBusy}
-                className="md:hidden inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-60 transition-colors cursor-pointer"
+                className="md:hidden inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-60 transition-colors cursor-pointer"
               >
                 <Icon d={ICON.play} className="h-3.5 w-3.5" /> Clock in
               </button>
@@ -3330,32 +3502,55 @@ export default function DashboardApp() {
               <button
                 type="button"
                 onClick={() => setTab("time")}
-                className="md:hidden inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
+                className="md:hidden inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-xs font-bold tabular-nums text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
               >
-                ✓ {formatHM(durationMs)}
+                <Icon d={ICON.check} className="h-3.5 w-3.5" />
+                {formatHM(durationMs)}
               </button>
             )}
             {onShift && (
               <button
                 type="button"
-                onClick={() => setTab("time")}
-                className="md:hidden inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 font-mono text-xs font-bold tabular-nums text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
+                onClick={canConfirmCheckInNow ? openManualCheckInModal : () => setTab("time")}
+                className={`md:hidden inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 font-mono text-xs font-bold tabular-nums cursor-pointer ${
+                  canConfirmCheckInNow
+                    ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                }`}
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                {formatHM(durationMs)}
+                <span className={`h-1.5 w-1.5 rounded-full animate-pulse ${canConfirmCheckInNow ? "bg-red-600" : "bg-emerald-500"}`} />
+                {canConfirmCheckInNow ? "Check-in" : formatHM(durationMs)}
               </button>
             )}
+
+            {/* Quick Command Palette Trigger (Ctrl/Cmd + K) */}
+            <button
+              id="worker-cmdk-trigger"
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="inline-flex h-9 items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50/90 px-2.5 text-xs font-medium text-zinc-500 transition-colors hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700/80 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:border-zinc-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+              title="Quick Command & Search (Ctrl/Cmd + K)"
+              aria-label="Open Quick Command Palette"
+            >
+              <svg className="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.9}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+              <span className="hidden lg:inline">Search…</span>
+              <kbd className="hidden sm:inline-block rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400">
+                ⌘K
+              </kbd>
+            </button>
 
             {/* Personal AI Assistant */}
             {profile?.status === "approved" && (
               <button
                 type="button"
                 onClick={() => setAiAssistantOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-900 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-red-600 hover:border-red-600 dark:border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-red-600 dark:hover:text-white transition-colors cursor-pointer"
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-900 px-2.5 text-xs font-bold text-white hover:bg-red-600 hover:border-red-600 dark:border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-red-600 dark:hover:text-white transition-colors cursor-pointer"
                 title="Open MFT Personal Assistant"
                 aria-label="Open MFT Assistant"
               >
-                <span aria-hidden>✦</span>
+                <Icon d={ICON.sparkles} className="h-4 w-4" />
                 <span className="hidden sm:inline">AI Help</span>
               </button>
             )}
@@ -3393,7 +3588,7 @@ export default function DashboardApp() {
             <button
               type="button"
               onClick={toggleTheme}
-              className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white transition-colors cursor-pointer"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-300 dark:hover:bg-zinc-700/80 dark:hover:text-white transition-colors cursor-pointer"
               title={`Switch to ${isDark ? "light" : "dark"} mode`}
               aria-label="Toggle theme"
             >
@@ -3404,7 +3599,7 @@ export default function DashboardApp() {
             {MARKETING && (
               <Link
                 href={MARKETING}
-                className="hidden sm:inline-flex rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
+                className="hidden sm:inline-flex h-9 items-center rounded-xl border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
               >
                 Website
               </Link>
@@ -3416,7 +3611,7 @@ export default function DashboardApp() {
               onClick={() => void handleLogout()}
               title="Sign out"
               aria-label="Sign out"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white p-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 hover:text-red-600 sm:px-3 sm:py-1.5 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 dark:hover:text-red-400 transition-colors cursor-pointer"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 hover:text-red-600 sm:px-3 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-700 dark:hover:text-red-400 transition-colors cursor-pointer"
             >
               <Icon d={ICON.logout} className="h-4 w-4 sm:hidden" />
               <span className="hidden sm:inline">Sign out</span>
@@ -3424,49 +3619,62 @@ export default function DashboardApp() {
           </div>
         </div>
 
-        {/* ── Sub Navigation Tabs ── */}
-        <nav
-          className="mx-auto hidden max-w-6xl gap-1 px-4 sm:px-6 lg:flex overflow-x-auto"
+        {/* ── Accessible Desktop Navigation Tablist ── */}
+        <div
+          role="tablist"
           aria-label="Dashboard sections"
+          className="mft-no-scrollbar mx-auto hidden max-w-6xl gap-1 px-4 sm:px-6 lg:flex overflow-x-auto"
         >
-          {TABS.map((t) => {
+          {TABS.map((t, idx) => {
             const isActive = tab === t.id;
             const count =
               t.id === "alerts" ? unreadAlerts : t.id === "tasks" ? taskStats.pending : t.id === "exceptions" ? pendingRequests : 0;
             return (
               <button
                 key={t.id}
+                id={`worker-tab-${t.id}`}
+                ref={(el) => {
+                  desktopTabRefs.current[t.id] = el;
+                }}
                 type="button"
-                onClick={() => setTab(t.id)}
-                aria-current={isActive ? "page" : undefined}
-                className={`relative flex items-center gap-2 px-4 py-3 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                role="tab"
+                aria-selected={isActive}
+                aria-controls={`worker-tabpanel-${t.id}`}
+                tabIndex={isActive ? 0 : -1}
+                onClick={() => {
+                  setTab(t.id);
+                  desktopTabRefs.current[t.id]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+                }}
+                onKeyDown={(e) => handleDesktopTabKeyDown(e, idx)}
+                className={`mft-tab-btn relative flex items-center gap-2 px-4 py-2.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   isActive
-                    ? "text-red-600"
-                    : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    ? "text-zinc-950 dark:text-white"
+                    : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                 }`}
               >
-                <Icon d={t.icon} />
+                <Icon d={t.icon} className={isActive ? "h-4 w-4 text-red-600 dark:text-red-400" : "h-4 w-4"} />
                 <span>{t.label}</span>
                 {t.id === "time" && onShift && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="On shift" />}
                 {count > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-px text-[10px] font-bold ${
-                      t.id === "alerts" ? "bg-red-600 text-white" : "bg-zinc-200 text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200"
+                    className={`rounded-full px-1.5 py-px font-mono text-[10px] font-bold tabular-nums ${
+                      t.id === "alerts"
+                        ? "bg-red-600 text-white"
+                        : isActive
+                          ? "bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300"
+                          : "bg-zinc-200/80 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
                     }`}
                   >
                     {count}
                   </span>
                 )}
                 {t.id === "tasks" && unreadChatMessages > 0 && (
-                  <span className="h-2 w-2 rounded-full bg-blue-500 animate-pulse" title={`${unreadChatMessages} unread messages`} />
-                )}
-                {isActive && (
-                  <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-red-600 rounded-full" />
+                  <span className="h-2 w-2 rounded-full bg-sky-500 animate-pulse" title={`${unreadChatMessages} unread messages`} />
                 )}
               </button>
             );
           })}
-        </nav>
+        </div>
       </header>
 
       {/* Offline banner */}
@@ -3593,220 +3801,91 @@ export default function DashboardApp() {
           </div>
         )}
 
+        <div id={`worker-tabpanel-${tab}`} role="tabpanel" aria-labelledby={`worker-tab-${tab}`}>
         {/* TAB: TASKS (home) */}
         {tab === "tasks" && (
-          <section aria-labelledby="tasks-heading" className="space-y-6">
-            {/* Today summary */}
-            <div className="relative overflow-hidden rounded-2xl border border-zinc-200 bg-gradient-to-br from-zinc-900 via-zinc-900 to-red-950 p-5 text-white sm:p-6 dark:border-zinc-800 animate-fade-in" style={{ boxShadow: "var(--mft-shadow-lg)" }}>
-              <div className="pointer-events-none absolute -right-16 -top-16 h-56 w-56 rounded-full bg-red-600/30 blur-3xl" />
-              <div className="relative flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-zinc-400">
-                    {new Date(nowServerMs).toLocaleDateString(undefined, {
-                      timeZone: CAIRO_TZ,
-                      weekday: "long",
-                      month: "long",
-                      day: "numeric",
-                    })}
-                  </p>
-                  <h1 id="tasks-heading" className="mt-1 text-xl font-semibold tracking-tight sm:text-2xl">
-                    {greetingFor()}, {firstName}
-                  </h1>
-                  <p className="mt-1 text-sm text-zinc-300">
-                    {taskStats.pending > 0
-                      ? <>You have <span className="font-semibold text-white">{taskStats.pending} open task{taskStats.pending === 1 ? "" : "s"}</span>{taskStats.review > 0 ? <> and {taskStats.review} waiting for review</> : null}.</>
-                      : taskStats.review > 0
-                        ? <>{taskStats.review} task{taskStats.review === 1 ? " is" : "s are"} waiting for admin review.</>
-                        : <>You&apos;re all caught up — no open tasks right now.</>}
-                  </p>
-                </div>
-
-                {/* Shift card */}
-                <div className="flex shrink-0 items-center gap-4 rounded-xl bg-white/5 p-3 pr-4 ring-1 ring-white/10 backdrop-blur">
-                  <div className="relative h-14 w-14 shrink-0">
-                    <svg viewBox="0 0 36 36" className="h-14 w-14 -rotate-90" aria-hidden>
-                      <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="3" />
-                      <circle
-                        cx="18" cy="18" r="15.5" fill="none"
-                        stroke={onShift ? "#10b981" : "#f59e0b"} strokeWidth="3" strokeLinecap="round"
-                        strokeDasharray={`${(shiftPct / 100) * 97.4} 97.4`}
-                        className="transition-all duration-700"
-                      />
-                    </svg>
-                    <span className="absolute inset-0 flex items-center justify-center text-[11px] font-bold tabular-nums">{shiftPct}%</span>
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-[11px] font-medium text-zinc-400">
-                      {onShift
-                        ? "On shift"
-                        : todayCompletedSession
-                          ? "Shift completed today"
-                          : "Not clocked in"}
-                    </p>
-                    <p className="font-mono text-lg font-bold tabular-nums leading-tight">{formatHM(durationMs)}</p>
-                    <p className="text-[11px] text-zinc-400">
-                      {onShift
-                        ? `${formatHM(remainingMs)} left`
-                        : todayCompletedSession
-                          ? "Done for today"
-                          : "logged today"}
-                    </p>
-                  </div>
-                  {onShift ? (
-                    <button
-                      type="button"
-                      onClick={() => void clockOut()}
-                      disabled={shiftBusy}
-                      className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-2 text-xs font-semibold ring-1 ring-white/15 transition-colors hover:bg-white/20 disabled:opacity-60 cursor-pointer"
-                    >
-                      <Icon d={ICON.stop} /> Clock out
-                    </button>
-                  ) : todayCompletedSession ? (
-                    <span className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-2 text-xs font-bold text-emerald-300 ring-1 ring-emerald-400/30">
-                      ✓ Done today
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void startActiveShift()}
-                      disabled={shiftBusy}
-                      className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-bold text-white shadow-lg shadow-emerald-900/40 transition-colors hover:bg-emerald-400 disabled:opacity-60 cursor-pointer"
-                    >
-                      <Icon d={ICON.play} /> {shiftBusy ? "Starting…" : "Clock in"}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Quick stats */}
-              <div className="relative mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {([
-                  { label: "Open tasks", value: taskStats.pending, onClick: undefined, hint: "To do & in progress" },
-                  { label: "Completion", value: `${taskStats.rate}%`, onClick: undefined, hint: `${taskStats.completed} of ${taskStats.total} done` },
-                  { label: "Unread alerts", value: unreadAlerts, onClick: () => setTab("alerts"), hint: unreadAlerts ? "Tap to review" : "All caught up", alert: unreadAlerts > 0 },
-                  { label: "Pending requests", value: pendingRequests, onClick: () => setTab("exceptions"), hint: pendingRequests ? "Awaiting HR" : "None pending" },
-                ] as { label: string; value: string | number; onClick?: () => void; hint: string; alert?: boolean }[]).map((s) => {
-                  const inner = (
-                    <>
-                      <p className="flex items-center gap-1.5 text-[11px] text-zinc-400">
-                        {s.label}
-                        {s.alert && <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse" />}
-                      </p>
-                      <p className="text-xl font-semibold tabular-nums">{s.value}</p>
-                      <p className="truncate text-[10px] text-zinc-500">{s.hint}</p>
-                    </>
-                  );
-                  return s.onClick ? (
-                    <button key={s.label} type="button" onClick={s.onClick} className="rounded-xl bg-white/5 px-3.5 py-2.5 text-left ring-1 ring-white/10 transition-colors hover:bg-white/10 cursor-pointer">
-                      {inner}
-                    </button>
-                  ) : (
-                    <div key={s.label} className="rounded-xl bg-white/5 px-3.5 py-2.5 ring-1 ring-white/10">{inner}</div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* HR-POL-2026 Quick Access Bar (Permissions, Leave, Overtime & Expenses) */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setTab("time")}
-                  className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-semibold text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
-                >
-                  <span>⏱️</span>
-                  <span>
-                    الأذونات الشهرية:{" "}
-                    <strong className="font-mono text-red-600 dark:text-red-400">
-                      {Math.max(0, policyCfg.permissionMaxCount - policyUsage.count)}/{policyCfg.permissionMaxCount}
-                    </strong>{" "}
-                    ({Math.max(0, policyCfg.permissionMaxMinutes - policyUsage.minutes)}m left)
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab("time")}
-                  className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-semibold text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
-                >
-                  <span>🌴</span>
-                  <span>
-                    رصيد الإجازات السنوية:{" "}
-                    <strong className="font-mono text-emerald-600 dark:text-emerald-400">
-                      {leaveAccrual ? `${leaveAccrual.balance} يوم` : "عرض الرصيد"}
-                    </strong>
-                  </span>
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExceptionType("advance_late");
-                    setTab("exceptions");
-                  }}
-                  className="rounded-xl border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-bold text-violet-800 hover:bg-violet-100 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-300 cursor-pointer"
-                >
-                  ⏰ إذن تأخير مسبق / Advance Late
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExceptionType("unpaid_leave");
-                    setTab("exceptions");
-                  }}
-                  className="rounded-xl border border-teal-300 bg-teal-50 px-3 py-1.5 text-xs font-bold text-teal-800 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-300 cursor-pointer"
-                >
-                  📅 إجازة بدون مرتب / Unpaid Leave
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExceptionType("annual_leave");
-                    setTab("exceptions");
-                  }}
-                  className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300 cursor-pointer"
-                >
-                  🌴 طلب إجازة سنوية / Leave
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExceptionType("overtime");
-                    setTab("exceptions");
-                  }}
-                  className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300 cursor-pointer"
-                >
-                  🌙 طلب إضافي / Overtime
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOutsideLocationModalOpen(true)}
-                  className="rounded-xl border border-purple-300 bg-purple-50 px-3 py-1.5 text-xs font-bold text-purple-800 hover:bg-purple-100 dark:border-purple-800 dark:bg-purple-950/50 dark:text-purple-300 cursor-pointer"
-                >
-                  🚗 مأمورية خارجية (بساعات وسكرين شوت)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab("expenses")}
-                  className="rounded-xl border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-300 cursor-pointer"
-                >
-                  🚕 مصروف أو مأمورية / Expense
-                </button>
-              </div>
-            </div>
-
-            <TasksPanel
-              db={firebaseClient.db}
-              uid={uid}
-              workerName={`${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() || uid}
-              workerEmail={profile.email}
-              workerRole={profile.role}
-              focusTaskId={focusTaskId}
-              onFocusTaskHandled={() => setFocusTaskId(null)}
-              onNewAdminMessage={handleNewAdminMessage}
+          <div className="space-y-6">
+            <WorkerTodayHero
+              greeting={greetingFor()}
+              firstName={firstName}
+              nowMs={nowServerMs}
+              onShift={onShift}
+              todayCompletedSession={todayCompletedSession}
+              shiftBusy={shiftBusy}
+              durationMs={durationMs}
+              remainingMs={remainingMs}
+              shiftPct={shiftPct}
+              shiftLimitAtMs={shiftLimitAtMs}
+              standardHours={hrSettings.standardHours || 8}
+              approvedOvertimeMinutes={overtimeMinutes}
+              pendingOvertimeMinutes={pendingOvertimeMinutes}
+              canConfirmCheckInNow={canConfirmCheckInNow}
+              showCheckInStatus={showCheckInStatus}
+              msUntilCheckInEnd={msUntilCheckInEnd}
+              todayHolidayName={todayHoliday?.name ?? null}
+              isTodayWeekend={isTodayWeekend}
+              remainingPermCount={Math.max(0, policyCfg.permissionMaxCount - policyUsage.count)}
+              maxPermCount={policyCfg.permissionMaxCount}
+              remainingPermMinutes={Math.max(0, policyCfg.permissionMaxMinutes - policyUsage.minutes)}
+              isApprovedWorker={profile?.status === "approved"}
+              stats={{
+                dueToday: taskStats.dueToday,
+                overdue: taskStats.overdue,
+                inReview: taskStats.review,
+                activeProjects: taskStats.activeProjects,
+                completed: taskStats.completed,
+                pending: taskStats.pending,
+                total: taskStats.total,
+              }}
+              onClockIn={() => setShowShiftChoiceModal(true)}
+              onClockOut={() => void clockOut()}
+              onOpenTimeTab={() => setTab("time")}
+              onConfirmCheckIn={openManualCheckInModal}
+              onRequestOvertime={() => {
+                if (onShift) setIsProactiveOvertimeOpen(true);
+                else {
+                  setExceptionType("overtime");
+                  setTab("exceptions");
+                }
+              }}
+              onRequestPermissionOrLeave={() => {
+                setExceptionType("advance_late");
+                setTab("exceptions");
+              }}
+              onLogExpense={() => setTab("expenses")}
+              onOpenPushSetup={() => setNotifSettingsSignal((n) => n + 1)}
+              onOpenAiAssistant={() => setAiAssistantOpen(true)}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              onKpiClick={(target) => {
+                if (target === "due_today") {
+                  triggerTasksFilter({ due: "today", status: "all", scope: "assigned-me", resetOthers: true });
+                } else if (target === "overdue") {
+                  triggerTasksFilter({ due: "overdue", status: "all", scope: "assigned-me", resetOthers: true });
+                } else if (target === "in_review") {
+                  triggerTasksFilter({ status: "pending-approval", scope: "assigned-me", resetOthers: true });
+                } else if (target === "active_projects") {
+                  triggerTasksFilter({ projectId: "all", groupByProject: true, status: "all", scope: "assigned-me", resetOthers: true });
+                } else if (target === "completed") {
+                  triggerTasksFilter({ status: "completed", scope: "assigned-me", resetOthers: true });
+                }
+              }}
             />
-          </section>
+
+            <div id="worker-tasks-workspace">
+              <TasksPanel
+                db={firebaseClient.db}
+                uid={uid}
+                workerName={`${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() || uid}
+                workerEmail={profile.email}
+                workerRole={profile.role}
+                focusTaskId={focusTaskId}
+                onFocusTaskHandled={() => setFocusTaskId(null)}
+                onNewAdminMessage={handleNewAdminMessage}
+                externalFilter={tasksExternalFilter}
+                chatNotifications={chatNotifications}
+              />
+            </div>
+          </div>
         )}
 
         {/* TAB: WORK SESSION / TIME */}
@@ -4174,6 +4253,25 @@ export default function DashboardApp() {
                 </div>
               </div>
             </div>
+
+            {/* Personal 7-Day Working Hours SVG Chart */}
+            <WorkerWeeklyHoursCard
+              db={firebaseClient.db}
+              uid={uid}
+              exceptions={exceptions}
+              hrSettings={hrSettings}
+              todayCairoYmd={todayYmd}
+              nowMs={nowServerMs}
+              liveToday={
+                session
+                  ? {
+                      isActive: onShift,
+                      durationMs,
+                      firstClockIn,
+                    }
+                  : null
+              }
+            />
 
             {/* HR-POL-2026 permissions & leave */}
             <PermissionLeaveCard
@@ -5398,6 +5496,7 @@ export default function DashboardApp() {
             </div>
           </section>
         )}
+        </div>
       </main>
 
       {/* ── MODAL: Session Start Mode Choice & Task Selection ── */}
@@ -5944,35 +6043,91 @@ export default function DashboardApp() {
         />
       )}
 
-      {/* ── Mobile Bottom Navigation Bar ── */}
+      {/* ── Worker Quick Command Palette (Ctrl/Cmd + K, native <dialog>) ── */}
+      <WorkerCommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        tasks={myAllTasks}
+        projects={myProjects}
+        onShift={onShift}
+        todayCompletedSession={todayCompletedSession}
+        isApprovedWorker={profile?.status === "approved"}
+        isDark={isDark}
+        onOpenTask={(taskId) => {
+          setFocusTaskId(taskId);
+          setTab("tasks");
+        }}
+        onSelectProject={(projectId) => {
+          triggerTasksFilter({ projectId, status: "all", resetOthers: true });
+        }}
+        onOpenProjectChat={(projectId) => {
+          setFocusTaskId(`project:${projectId}`);
+          setTab("tasks");
+        }}
+        onNavigateTab={(nextTab) => setTab(nextTab)}
+        onStartShift={() => setShowShiftChoiceModal(true)}
+        onRequestOvertime={() => {
+          if (onShift) setIsProactiveOvertimeOpen(true);
+          else {
+            setExceptionType("overtime");
+            setTab("exceptions");
+          }
+        }}
+        onRequestLeaveOrPermission={(reqType) => {
+          setExceptionType(reqType);
+          setTab("exceptions");
+        }}
+        onLogExpense={() => setTab("expenses")}
+        onOpenPushSetup={() => setNotifSettingsSignal((n) => n + 1)}
+        onToggleTheme={toggleTheme}
+        onOpenAiAssistant={() => setAiAssistantOpen(true)}
+      />
+
+      {/* ── Mobile Bottom Navigation Dock ── */}
       <nav
-        className="fixed bottom-0 left-0 right-0 z-40 flex border-t border-zinc-200 bg-white/95 px-1 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] lg:hidden dark:border-zinc-800 dark:bg-zinc-900/95 backdrop-blur-md"
+        className="fixed bottom-0 left-0 right-0 z-40 flex border-t border-zinc-200/90 bg-white/95 px-1.5 py-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] lg:hidden dark:border-zinc-800/90 dark:bg-zinc-950/95 backdrop-blur-md shadow-[0_-4px_20px_rgba(9,9,11,0.06)] dark:shadow-[0_-4px_24px_rgba(0,0,0,0.45)]"
         aria-label="Mobile navigation"
       >
         {TABS.map((t) => {
-          const count = t.id === "alerts" ? unreadAlerts : t.id === "exceptions" ? pendingRequests : 0;
+          const isActive = tab === t.id;
+          const count =
+            t.id === "alerts"
+              ? unreadAlerts
+              : t.id === "tasks"
+                ? taskStats.pending
+                : t.id === "exceptions"
+                  ? pendingRequests
+                  : 0;
           return (
             <button
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              aria-current={tab === t.id ? "page" : undefined}
-              className={`relative flex flex-1 flex-col items-center gap-1 py-2 text-[10px] font-semibold transition-colors cursor-pointer ${
-                tab === t.id
-                  ? "text-red-600"
+              aria-current={isActive ? "page" : undefined}
+              className={`relative flex flex-1 flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition-colors cursor-pointer ${
+                isActive
+                  ? "text-red-600 dark:text-red-400"
                   : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
               }`}
             >
-              {tab === t.id && <span className="absolute top-0 h-0.5 w-8 rounded-full bg-red-600" />}
+              {isActive && <span className="absolute top-0 h-0.5 w-7 rounded-full bg-red-600 dark:bg-red-500" />}
               <Icon d={t.icon} className="h-5 w-5" />
               <span className="leading-tight">{t.short}</span>
               {count > 0 && (
-                <span className={`absolute right-[calc(50%-20px)] top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white ${t.id === "alerts" ? "bg-red-600" : "bg-amber-500"}`}>
-                  {count}
+                <span
+                  className={`absolute right-[calc(50%-20px)] top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[9px] font-bold tabular-nums text-white ${
+                    t.id === "alerts"
+                      ? "bg-red-600"
+                      : t.id === "exceptions"
+                        ? "bg-amber-500"
+                        : "bg-zinc-800 dark:bg-zinc-600"
+                  }`}
+                >
+                  {count > 99 ? "99+" : count}
                 </span>
               )}
               {t.id === "tasks" && unreadChatMessages > 0 && (
-                <span className="absolute right-[calc(50%-16px)] top-1.5 flex h-2 w-2 rounded-full bg-blue-500 animate-pulse" />
+                <span className="absolute right-[calc(50%-16px)] top-1.5 flex h-2 w-2 rounded-full bg-sky-500 animate-pulse" />
               )}
               {t.id === "time" && onShift && (
                 <span className="absolute right-[calc(50%-16px)] top-1.5 flex h-2 w-2 rounded-full bg-emerald-500" />

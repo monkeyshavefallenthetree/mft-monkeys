@@ -1,37 +1,46 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Oswald:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap");
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-heading: "Oswald", "Inter", sans-serif;
-  --font-mono: "IBM Plex Mono", monospace;
+  --font-sans: var(--font-jakarta), var(--font-arabic), "Plus Jakarta Sans", "IBM Plex Sans Arabic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-heading: var(--font-heading), var(--font-jakarta), "Plus Jakarta Sans", "IBM Plex Sans Arabic", sans-serif;
+  --font-mono: var(--font-jetbrains), var(--font-arabic), "JetBrains Mono", "IBM Plex Sans Arabic", monospace;
 }
 
 @layer base {
   :root {
-    color-scheme: light;
-    --mft-bg: #f8fafc;
+    color-scheme: light dark;
+    --brand-accent-light: #dc2626;
+    --brand-accent-dark: #f87171;
+    --accent-color: var(--brand-accent-light);
+    accent-color: var(--accent-color);
+    --mft-bg: #f6f7f9;
     --mft-surface: #ffffff;
-    --mft-surface-hover: #f1f5f9;
-    --mft-border: #e2e8f0;
-    --mft-border-strong: #cbd5e1;
+    --mft-surface-hover: #f4f4f6;
+    --mft-border: #e4e4e7;
+    --mft-border-strong: #d4d4d8;
     --mft-primary: #dc2626;
     --mft-primary-hover: #b91c1c;
     --mft-primary-soft: #fef2f2;
-    --mft-muted: #64748b;
-    --mft-text: #0f172a;
-    --mft-radius: 12px;
-    --mft-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-    --mft-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
-    --mft-shadow-lg: 0 12px 32px -8px rgba(15, 23, 42, 0.16), 0 4px 8px -4px rgba(15, 23, 42, 0.06);
+    --mft-muted: #71717a;
+    --mft-text: #09090b;
+    --mft-radius: 14px;
+    --mft-shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+    --mft-shadow: 0 1px 3px rgba(9, 9, 11, 0.05), 0 4px 12px -2px rgba(9, 9, 11, 0.04);
+    --mft-shadow-lg: 0 14px 34px -8px rgba(9, 9, 11, 0.12), 0 4px 10px -4px rgba(9, 9, 11, 0.05);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    :root {
+      --accent-color: light-dark(var(--brand-accent-light), var(--brand-accent-dark));
+    }
   }
 
   html.dark {
     color-scheme: dark;
     --mft-bg: #09090b;
-    --mft-surface: #121215;
+    --mft-surface: #111114;
     --mft-surface-hover: #18181b;
     --mft-border: #27272a;
     --mft-border-strong: #3f3f46;
@@ -41,14 +50,16 @@
     --mft-muted: #a1a1aa;
     --mft-text: #fafafa;
     --mft-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-    --mft-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.3);
-    --mft-shadow-lg: 0 12px 32px -8px rgba(0, 0, 0, 0.7);
+    --mft-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 4px 14px -2px rgba(0, 0, 0, 0.35);
+    --mft-shadow-lg: 0 16px 36px -8px rgba(0, 0, 0, 0.72);
   }
 
   html {
     background: var(--mft-bg);
     color: var(--mft-text);
     font-family: var(--font-sans);
+    letter-spacing: -0.011em;
+    accent-color: var(--accent-color);
   }
 
   body {
@@ -57,6 +68,8 @@
     color: var(--mft-text);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    accent-color: var(--accent-color);
   }
 
   button, input, select, textarea {
@@ -72,12 +85,23 @@
     outline-offset: 2px;
   }
 
-  /* Custom scrollbar */
+  /* Native modal dialog scroll containment & frosted backdrop (modern-web-guidance: dialog) */
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(9, 9, 11, 0.54);
+    backdrop-filter: blur(5px);
+  }
+
+  /* Refined scrollbars */
   ::-webkit-scrollbar { width: 8px; height: 8px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb { background: #d4d4d8; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
   html.dark ::-webkit-scrollbar-thumb { background: #3f3f46; }
-  ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+  ::-webkit-scrollbar-thumb:hover { background: #a1a1aa; }
   html.dark ::-webkit-scrollbar-thumb:hover { background: #52525b; }
 }
 
@@ -85,9 +109,9 @@
   .font-heading { font-family: var(--font-heading); }
   .font-mono { font-family: var(--font-mono); }
 
-  /* ── UI card & components ── */
+  /* ── Obsidian / Linear Studio surface cards ── */
   .ui-card {
-    @apply rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900;
+    @apply rounded-2xl border border-zinc-200/90 bg-white dark:border-zinc-800/90 dark:bg-zinc-900/95;
     box-shadow: var(--mft-shadow);
   }
   .ui-card-hover {
@@ -97,9 +121,9 @@
     box-shadow: var(--mft-shadow-lg);
   }
 
-  /* Brutal compatibility classes (modernized) */
+  /* Legacy compatibility utilities modernized to Studio aesthetic */
   .brutal-card {
-    @apply rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900;
+    @apply rounded-2xl border border-zinc-200/90 bg-white dark:border-zinc-800/90 dark:bg-zinc-900/95;
     box-shadow: var(--mft-shadow);
   }
   .brutal-card-hover {
@@ -107,26 +131,28 @@
   }
 
   .brutal-btn {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-600 bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-all hover:bg-red-700 hover:border-red-700 active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-600 bg-red-600 px-4 py-2 text-xs font-semibold text-white transition-all hover:bg-red-700 hover:border-red-700 active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60;
     box-shadow: 0 1px 2px rgba(220, 38, 38, 0.25);
   }
 
   .brutal-btn-outline {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 transition-all hover:bg-zinc-50 hover:border-zinc-400 active:scale-[0.98] cursor-pointer dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 dark:hover:border-zinc-600 disabled:opacity-60;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 transition-all hover:bg-zinc-50 hover:border-zinc-300 active:scale-[0.98] cursor-pointer dark:border-zinc-700 dark:bg-zinc-800/90 dark:text-zinc-200 dark:hover:bg-zinc-700 dark:hover:border-zinc-600 disabled:opacity-60;
     box-shadow: var(--mft-shadow-sm);
   }
 
   .brutal-input {
-    @apply w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-red-500 focus:ring-4 focus:ring-red-500/10 focus:outline-none transition-all dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-red-500 dark:focus:ring-red-500/20;
+    @apply w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-red-500 focus:ring-4 focus:ring-red-500/10 focus:outline-none transition-all dark:border-zinc-700/90 dark:bg-zinc-950/90 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-red-500 dark:focus:ring-red-500/20;
   }
 
   .brutal-badge {
     @apply inline-flex items-center rounded-md border border-zinc-200 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide dark:border-zinc-700;
   }
 
-  /* Cohesive Linear/Vercel/Raycast filter tab underline indicator (shared with Admin) */
+  /* Cohesive Linear/Vercel/Raycast filter & navigation tab underline indicator (shared with Admin) */
   .mft-tab-btn {
     position: relative;
+    flex: none;
+    scroll-snap-align: start;
     transition: color 0.15s ease;
   }
   .mft-tab-btn::after {

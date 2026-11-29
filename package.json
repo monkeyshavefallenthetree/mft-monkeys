@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start -p 3002",
     "lint": "eslint",
-    "test": "node scripts/verify-worker-fixes.mts && node scripts/verify-worker-ai.mts"
+    "test": "node scripts/verify-worker-fixes.mts && node scripts/verify-worker-ai.mts && node scripts/verify-worker-tasks-ux.mts"
   },
   "dependencies": {
     "@types/web-push": "^3.6.4",

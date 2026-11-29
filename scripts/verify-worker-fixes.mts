@@ -112,6 +112,11 @@ const {
   formatWorkerNotifTime,
 } = await import("../src/lib/worker/notificationFeed.ts");
 
+const {
+  buildWeeklyHoursSummary,
+  formatShortHoursHm,
+} = await import("../src/lib/worker/weeklyHours.ts");
+
 const webPushRoute = await import("../src/app/api/web-push/route.ts");
 const expoPushRoute = await import("../src/app/api/expo-push/route.ts");
 const serverTimeRoute = await import("../src/app/api/server-time/route.ts");
@@ -1242,6 +1247,149 @@ await test("WorkerNotificationCenter UX & accessibility invariants hold", () => 
   const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
   assert.ok(cssSrc.includes(".mft-tab-btn"), "globals.css must define .mft-tab-btn");
   assert.ok(cssSrc.includes(".mft-no-scrollbar"), "globals.css must define .mft-no-scrollbar");
+});
+
+/* ─────────────────── [8] Round-5 Worker Studio UX & 7-Day Cairo Weekly Hours ─────────────────── */
+console.log("\n[8] Round-5 Worker Studio UX, 7-Day Cairo Hours & Command Palette");
+
+await test("buildWeeklyHoursSummary enforces Cairo 7-day window, excludes missions/foreign UIDs, caps by approved-only OT, and computes punctuality", () => {
+  // 2026-10-21 14:00 Cairo (EEST UTC+3)
+  const today = "2026-10-21";
+  const nowMs = cairoAtYmdMinutes(today, 14 * 60).getTime();
+  const baseSettings = {
+    shiftStartTime: "10:00",
+    gracePeriodMinutes: 60,
+    lateCutoffTime: "11:00",
+    standardHours: 8,
+    weekendDays: [5, 6],
+    monthStartDay: 1,
+    policy2026Enabled: true,
+  } as any;
+
+  const summary = buildWeeklyHoursSummary({
+    uid: "worker-1",
+    todayCairoYmd: today,
+    nowMs,
+    hrSettings: baseSettings,
+    sessions: [
+      // Foreign worker doc MUST be excluded
+      {
+        id: "worker-2_2026-10-20",
+        workerId: "worker-2",
+        date: "2026-10-20",
+        isActive: false,
+        startTime: cairoAtYmdMinutes("2026-10-20", 10 * 60),
+        totalWorkTime: 8 * 3_600_000,
+      },
+      // External mission doc MUST be excluded
+      {
+        id: "mission_worker-1_2026-10-20",
+        workerId: "worker-1",
+        date: "2026-10-20",
+        isExternalMission: true,
+        isActive: false,
+        startTime: cairoAtYmdMinutes("2026-10-20", 9 * 60),
+        totalWorkTime: 4 * 3_600_000,
+      },
+      // 2026-10-19 (Mon): on-time (10:15), raw 11h logged, +60m approved OT -> strictly capped to 9h
+      {
+        id: "worker-1_2026-10-19",
+        workerId: "worker-1",
+        date: "2026-10-19",
+        isActive: false,
+        startTime: cairoAtYmdMinutes("2026-10-19", 10 * 60 + 15),
+        totalWorkTime: 11 * 3_600_000,
+      },
+      // 2026-10-20 (Tue): late (11:30), raw 10h logged, only PENDING OT -> strictly capped to 8h
+      {
+        id: "worker-1_2026-10-20",
+        workerId: "worker-1",
+        date: "2026-10-20",
+        isActive: false,
+        startTime: cairoAtYmdMinutes("2026-10-20", 11 * 60 + 30),
+        totalWorkTime: 10 * 3_600_000,
+      },
+      // 2026-10-21 (Wed, Today): active 4h logged (10:00 -> 14:00)
+      {
+        id: "worker-1_2026-10-21",
+        workerId: "worker-1",
+        date: "2026-10-21",
+        isActive: true,
+        startTime: cairoAtYmdMinutes("2026-10-21", 10 * 60),
+        segmentStartAt: cairoAtYmdMinutes("2026-10-21", 10 * 60),
+        bankedWorkTime: 0,
+      },
+    ],
+    exceptions: [
+      { id: "ot-1", type: "overtime", status: "approved", exceptionDate: "2026-10-19", lateMinutes: 60 } as any,
+      { id: "ot-2", type: "overtime", status: "pending", exceptionDate: "2026-10-20", lateMinutes: 120 } as any,
+    ],
+  });
+
+  assert.equal(summary.days.length, 7);
+  assert.equal(summary.days[0]!.dateYmd, "2026-10-15");
+  assert.equal(summary.days[6]!.dateYmd, "2026-10-21");
+
+  const mon = summary.days.find((d) => d.dateYmd === "2026-10-19")!;
+  assert.equal(mon.workedHours, 9); // 8h + 60m approved OT
+  assert.equal(mon.approvedOtMinutes, 60);
+  assert.equal(mon.isLate, false);
+
+  const tue = summary.days.find((d) => d.dateYmd === "2026-10-20")!;
+  assert.equal(tue.workedHours, 8); // Pending OT ignored, foreign/mission excluded!
+  assert.equal(tue.approvedOtMinutes, 0);
+  assert.equal(tue.isLate, true);
+
+  const wed = summary.days.find((d) => d.dateYmd === "2026-10-21")!;
+  assert.equal(wed.workedHours, 4);
+  assert.equal(wed.isActiveNow, true);
+  assert.equal(wed.isLate, false);
+
+  assert.equal(summary.daysWorked, 3);
+  assert.equal(summary.totalHours, 21); // 9 + 8 + 4
+  assert.equal(summary.onTimeDays, 2);
+  assert.equal(summary.lateDays, 1);
+  assert.equal(summary.punctualityPct, 67);
+  assert.equal(formatShortHoursHm(9 * 3_600_000 + 30 * 60_000), "9h 30m");
+});
+
+await test("Round-5 Studio typography, native <dialog> Command Palette, TodayHero & WeeklyHours invariants hold", () => {
+  const layoutSrc = fs.readFileSync(path.join(ROOT, "src", "app", "layout.tsx"), "utf8");
+  assert.ok(layoutSrc.includes("Plus_Jakarta_Sans"), "layout.tsx must load Plus_Jakarta_Sans");
+  assert.ok(layoutSrc.includes("IBM_Plex_Sans_Arabic"), "layout.tsx must load IBM_Plex_Sans_Arabic");
+  assert.ok(layoutSrc.includes("JetBrains_Mono"), "layout.tsx must load JetBrains_Mono");
+  assert.ok(layoutSrc.includes('name="color-scheme" content="light dark"'), "layout.tsx must declare color-scheme meta");
+
+  const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
+  assert.ok(cssSrc.includes("color-scheme: light dark"), "globals.css must set color-scheme: light dark");
+  assert.ok(cssSrc.includes("light-dark("), "globals.css must set accent-color with light-dark()");
+  assert.ok(cssSrc.includes("dialog:modal"), "globals.css must style dialog:modal overscroll-behavior: contain");
+  assert.ok(cssSrc.includes("dialog::backdrop"), "globals.css must style dialog::backdrop");
+
+  const cmdSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerCommandPalette.tsx"), "utf8");
+  assert.ok(cmdSrc.includes("<dialog"), "WorkerCommandPalette must use native <dialog>");
+  assert.ok(cmdSrc.includes("showModal()"), "WorkerCommandPalette must open via showModal()");
+  assert.ok(cmdSrc.includes("getBoundingClientRect()"), "WorkerCommandPalette must implement bounding-box backdrop dismiss");
+  assert.ok(cmdSrc.includes("e.nativeEvent.isComposing"), "WorkerCommandPalette must ignore Enter/arrows during IME composition");
+  assert.ok(cmdSrc.includes("e.target === inputRef.current"), "WorkerCommandPalette must only intercept Enter from search input");
+
+  const heroSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerTodayHero.tsx"), "utf8");
+  assert.ok(heroSrc.includes("canConfirmCheckInNow"), "WorkerTodayHero must strictly gate check-in button via canConfirmCheckInNow");
+  assert.ok(heroSrc.includes("pendingOvertimeMinutes"), "WorkerTodayHero must distinguish pending OT from approved OT");
+
+  const weeklySrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerWeeklyHoursCard.tsx"), "utf8");
+  assert.ok(weeklySrc.includes('role="button"') && weeklySrc.includes("tabIndex={0}"), "WorkerWeeklyHoursCard bars must be keyboard-accessible");
+
+  const expSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "ExpensesPanel.tsx"), "utf8");
+  assert.ok(expSrc.includes('id="worker-expense-tabpanel"') && expSrc.includes('role="tabpanel"'), "ExpensesPanel must wire ARIA tabpanel");
+
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes("<WorkerTodayHero"), "DashboardApp must mount WorkerTodayHero");
+  assert.ok(dashSrc.includes("<WorkerCommandPalette"), "DashboardApp must mount WorkerCommandPalette");
+  assert.ok(dashSrc.includes("<WorkerWeeklyHoursCard"), "DashboardApp must mount WorkerWeeklyHoursCard");
+  assert.ok(dashSrc.includes('role="tablist"'), "DashboardApp desktop navigation must use role=tablist");
+  assert.ok(dashSrc.includes('role="tabpanel"') && dashSrc.includes("worker-tabpanel-"), "DashboardApp must link desktop tabs to role=tabpanel");
+  assert.ok(dashSrc.includes("taskDateToCairoYmd(data.dueDate)"), "DashboardApp must use crash-proof taskDateToCairoYmd for dueDate");
 });
 
 /* ─────────────────────────── Summary ─────────────────────────── */
