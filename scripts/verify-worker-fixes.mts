@@ -117,6 +117,18 @@ const {
   formatShortHoursHm,
 } = await import("../src/lib/worker/weeklyHours.ts");
 
+const {
+  ASSIGNMENT_HISTORY_LIMIT,
+  isWorkerAdminOrAccountManager,
+  canUserManageTask,
+  resolveTaskActorRole,
+  formatEmailDisplayName,
+  getTaskAssignerLabel,
+  haveAssigneesChanged,
+  buildTaskCreateAttribution,
+  buildTaskReassignAttribution,
+} = await import("../src/lib/worker/tasks.ts");
+
 const webPushRoute = await import("../src/app/api/web-push/route.ts");
 const expoPushRoute = await import("../src/app/api/expo-push/route.ts");
 const serverTimeRoute = await import("../src/app/api/server-time/route.ts");
@@ -1390,6 +1402,142 @@ await test("Round-5 Studio typography, native <dialog> Command Palette, TodayHer
   assert.ok(dashSrc.includes('role="tablist"'), "DashboardApp desktop navigation must use role=tablist");
   assert.ok(dashSrc.includes('role="tabpanel"') && dashSrc.includes("worker-tabpanel-"), "DashboardApp must link desktop tabs to role=tabpanel");
   assert.ok(dashSrc.includes("taskDateToCairoYmd(data.dueDate)"), "DashboardApp must use crash-proof taskDateToCairoYmd for dueDate");
+});
+
+await test("Account Manager allowlist removes mayamahmoud@mft.com and authorizes doaa@mft.com & gloria@mft.com", () => {
+  const unassignedTask = { id: "t-1", title: "Task", assignedTo: ["other-uid"] } as any;
+
+  assert.equal(isWorkerAdminOrAccountManager({ email: "mayamahmoud@mft.com" }), false);
+  assert.equal(isWorkerAdminOrAccountManager({ email: "MAYAMAHMOUD@MFT.COM" }), false);
+  assert.equal(canUserManageTask(unassignedTask, "maya-uid", { email: "mayamahmoud@mft.com" }), false);
+
+  assert.equal(isWorkerAdminOrAccountManager({ email: "doaa@mft.com" }), true);
+  assert.equal(isWorkerAdminOrAccountManager({ email: "DOAA@MFT.COM" }), true);
+  assert.equal(canUserManageTask(unassignedTask, "doaa-uid", { email: "doaa@mft.com" }), true);
+
+  assert.equal(isWorkerAdminOrAccountManager({ email: "gloria@mft.com" }), true);
+  assert.equal(isWorkerAdminOrAccountManager({ email: "Gloria@mft.com" }), true);
+  assert.equal(canUserManageTask(unassignedTask, "gloria-uid", { email: "gloria@mft.com" }), true);
+
+  assert.equal(isWorkerAdminOrAccountManager({ email: "admin@mft.com" }), true);
+  assert.equal(isWorkerAdminOrAccountManager({ email: "hr@mft.com" }), true);
+  assert.equal(isWorkerAdminOrAccountManager({ email: "worker@mft.com", role: "designer" }), false);
+  assert.equal(canUserManageTask(unassignedTask, "worker-uid", { email: "worker@mft.com", role: "designer" }), false);
+});
+
+/* ─────────────────── [9] Task Assigner Attribution & Workspace Alignment ─────────────────── */
+console.log("\n[9] Task Assigner Attribution, Role Detection & History Cap");
+
+await test("resolveTaskActorRole & getTaskAssignerLabel match mft-admin contract and handle legacy fallback", () => {
+  assert.equal(resolveTaskActorRole({ email: "DOAA@MFT.COM" }), "ops_admin");
+  assert.equal(resolveTaskActorRole({ email: "gloria@mft.com" }), "ops_admin");
+  assert.equal(resolveTaskActorRole({ email: "admin@mft.com" }), "super_admin");
+  assert.equal(resolveTaskActorRole({ email: "hr@mft.com" }), "hr_admin");
+  assert.equal(resolveTaskActorRole({ email: "dev@mft.com", role: "developer" }), "worker");
+  assert.equal(resolveTaskActorRole({ email: "someone@mft.com", role: "account-manager" }), "ops_admin");
+
+  assert.equal(formatEmailDisplayName("doaa@mft.com"), "Doaa");
+  assert.equal(formatEmailDisplayName("gloria@mft.com"), "Gloria");
+  assert.equal(formatEmailDisplayName("admin@mft.com"), "Super Admin");
+  assert.equal(formatEmailDisplayName("ahmed.hassan@mft.com"), "Ahmed Hassan");
+
+  // Priority: assignedByName -> formatted assignedByEmail -> createdByName -> formatted createdByEmail -> null
+  assert.equal(
+    getTaskAssignerLabel({ assignedByName: "Doaa", assignedByEmail: "gloria@mft.com", createdByName: "Other" }),
+    "Doaa",
+  );
+  assert.equal(
+    getTaskAssignerLabel({ assignedByEmail: "gloria@mft.com", createdByName: "Other" }),
+    "Gloria",
+  );
+  assert.equal(
+    getTaskAssignerLabel({ assignedByEmail: "ADMIN@MFT.COM" }),
+    "Super Admin",
+  );
+  assert.equal(
+    getTaskAssignerLabel({ createdByName: "Sara" }),
+    "Sara",
+  );
+  assert.equal(
+    getTaskAssignerLabel({ createdByEmail: "doaa@mft.com" }),
+    "Doaa",
+  );
+  assert.equal(getTaskAssignerLabel({}), null);
+  assert.equal(getTaskAssignerLabel(null), null);
+});
+
+await test("buildTaskCreateAttribution & buildTaskReassignAttribution stamp lowercase email, ISO history, preserve immutable createdBy*, and cap history to 10", () => {
+  const created = buildTaskCreateAttribution({
+    actor: { uid: "u-doaa", email: "  DOAA@MFT.COM ", name: "Doaa", role: "ops_admin" },
+    assignedWorkerIds: ["w1", "w2", "w1"],
+    assignedWorkerName: "Ali, Sara",
+    nowIso: "2026-11-29T10:00:00.000Z",
+  });
+
+  assert.equal(created.createdBy, "u-doaa");
+  assert.equal(created.createdByEmail, "doaa@mft.com");
+  assert.equal(created.createdByName, "Doaa");
+  assert.equal(created.createdByRole, "ops_admin");
+  assert.equal(created.assignedBy, "u-doaa");
+  assert.equal(created.assignedByEmail, "doaa@mft.com");
+  assert.equal(created.assignedByName, "Doaa");
+  assert.equal(created.assignedByRole, "ops_admin");
+  assert.equal(created.assignmentHistory.length, 1);
+  assert.deepEqual(created.assignmentHistory[0]!.assignedWorkerIds, ["w1", "w2"]);
+  assert.equal(typeof created.assignmentHistory[0]!.assignedAt, "string");
+  assert.equal(created.assignmentHistory[0]!.assignedAt, "2026-11-29T10:00:00.000Z");
+
+  // Unchanged assignees (reordered) -> returns null so we don't clobber assignedBy*
+  assert.equal(haveAssigneesChanged(["w1", "w2"], ["w2", "w1"]), false);
+  const unchanged = buildTaskReassignAttribution({
+    actor: { uid: "u-gloria", email: "gloria@mft.com", name: "Gloria" },
+    prevAssigneeIds: ["w1", "w2"],
+    nextAssigneeIds: ["w2", "w1"],
+    nextAssignedWorkerName: "Sara, Ali",
+    prevHistory: created.assignmentHistory,
+  });
+  assert.equal(unchanged, null);
+
+  // Reassigning updates assignedBy*, never returns createdBy*, and caps history to ASSIGNMENT_HISTORY_LIMIT (10)
+  const tenPrior = Array.from({ length: 10 }, (_, i) => ({
+    assignedBy: `u-${i}`,
+    assignedByEmail: `u${i}@mft.com`,
+    assignedByName: `User ${i}`,
+    assignedByRole: "worker",
+    assignedWorkerIds: [`w-${i}`],
+    assignedWorkerName: `Worker ${i}`,
+    assignedAt: `2026-11-20T0${i}:00:00.000Z`,
+  }));
+  const reassigned = buildTaskReassignAttribution({
+    actor: { uid: "u-gloria", email: "Gloria@mft.com", name: "Gloria" },
+    prevAssigneeIds: ["w-9"],
+    nextAssigneeIds: ["w-10"],
+    nextAssignedWorkerName: "Nour",
+    prevHistory: tenPrior,
+    nowIso: "2026-11-29T11:00:00.000Z",
+  });
+  assert.ok(reassigned);
+  assert.equal(reassigned.assignedBy, "u-gloria");
+  assert.equal(reassigned.assignedByEmail, "gloria@mft.com");
+  assert.equal(reassigned.assignedByName, "Gloria");
+  assert.equal(reassigned.assignedByRole, "ops_admin");
+  assert.equal("createdBy" in reassigned, false);
+  assert.equal("createdByEmail" in reassigned, false);
+  assert.equal(reassigned.assignmentHistory.length, ASSIGNMENT_HISTORY_LIMIT);
+  assert.equal(reassigned.assignmentHistory[0]!.assignedBy, "u-1"); // oldest entry u-0 dropped
+  assert.equal(reassigned.assignmentHistory[9]!.assignedBy, "u-gloria");
+  assert.equal(reassigned.assignmentHistory[9]!.assignedAt, "2026-11-29T11:00:00.000Z");
+
+  // Static wiring checks across Worker UI components
+  const panelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  assert.ok(panelSrc.includes("createdByEmail: workerEmail"), "TasksPanel must pass createdByEmail into createTask");
+  assert.ok(panelSrc.includes("Assigned by "), "TasksPanel must display Assigned by attribution");
+  assert.ok(panelSrc.includes("workerEmail={workerEmail}"), "TasksPanel must pass workerEmail to TaskDetailDrawer");
+
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskDetailDrawer.tsx"), "utf8");
+  assert.ok(drawerSrc.includes("getTaskAssignerLabel(task)"), "TaskDetailDrawer must render getTaskAssignerLabel");
+  assert.ok(drawerSrc.includes("Account: {task.accountName}"), "TaskDetailDrawer must render Account badge when present");
+  assert.ok(drawerSrc.includes("email: workerEmail"), "TaskDetailDrawer must pass actor email to updateTask on assignee change");
 });
 
 /* ─────────────────────────── Summary ─────────────────────────── */

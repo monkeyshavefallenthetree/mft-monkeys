@@ -12,7 +12,17 @@ import {
 } from "firebase/firestore";
 import type { Firestore, Timestamp } from "firebase/firestore";
 
-export type ProjectRow = { id: string; name?: string; createdAt?: Timestamp; [k: string]: unknown };
+export type ProjectRow = {
+  id: string;
+  name?: string;
+  clientName?: string | null;
+  accountId?: string | null;
+  accountName?: string | null;
+  accountManagerEmail?: string | null;
+  accountManagerName?: string | null;
+  createdAt?: Timestamp;
+  [k: string]: unknown;
+};
 export type WorkerRow = {
   id: string;
   firstName?: string;
@@ -31,6 +41,27 @@ export type Subtask = {
   link?: string;
   completed: boolean;
 };
+
+export type TaskActorRole = "super_admin" | "ops_admin" | "hr_admin" | "worker";
+
+export type TaskAssignmentHistoryEntry = {
+  assignedBy?: string | null;
+  assignedByEmail?: string | null;
+  assignedByName?: string | null;
+  assignedByRole?: string | null;
+  assignedWorkerIds: string[];
+  assignedWorkerName: string;
+  assignedAt: string;
+};
+
+export type TaskAttributionActor = {
+  uid: string;
+  email?: string | null;
+  name?: string | null;
+  role?: string | null;
+};
+
+export const ASSIGNMENT_HISTORY_LIMIT = 10;
 
 export function sanitizeSubtask(st: Partial<Subtask>): Subtask {
   const item: Subtask = {
@@ -59,6 +90,7 @@ export type TaskRow = {
   department?: string;
   priority?: string;
   assignedTo?: string | string[];
+  assignedWorkerIds?: string[];
   assignedWorkerName?: string;
   startDate?: Timestamp | Date | null;
   dueDate?: Timestamp | Date | null;
@@ -66,14 +98,27 @@ export type TaskRow = {
   status?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+  assignedAt?: Timestamp | Date | string | null;
   startedAt?: Timestamp;
   submittedForApprovalAt?: Timestamp;
   rejectionReason?: string;
   subtasks?: Subtask[];
   createdBy?: string;
+  createdByEmail?: string | null;
   createdByName?: string;
+  createdByRole?: string | null;
+  assignedBy?: string | null;
+  assignedByEmail?: string | null;
+  assignedByName?: string | null;
+  assignedByRole?: string | null;
+  accountId?: string | null;
+  accountName?: string | null;
+  assignmentHistory?: TaskAssignmentHistoryEntry[];
   [k: string]: unknown;
 };
+
+/** Alias matching the cross-repo TaskItem attribution contract. */
+export type TaskItem = TaskRow;
 
 export async function loadProjects(db: Firestore): Promise<ProjectRow[]> {
   const snap = await getDocs(collection(db, "projects"));
@@ -131,7 +176,8 @@ export function getTaskAssigneeIds(task: TaskRow | null | undefined): string[] {
 
 const ADMIN_OR_ACCOUNT_MANAGER_EMAILS = new Set([
   "admin@mft.com",
-  "mayamahmoud@mft.com",
+  "doaa@mft.com",
+  "gloria@mft.com",
   "hr@mft.com",
 ]);
 
@@ -143,6 +189,232 @@ const ADMIN_OR_ACCOUNT_MANAGER_ROLES = new Set([
   "account-manager",
   "account manager",
 ]);
+
+const ACCOUNT_MANAGER_EMAILS = new Set([
+  "doaa@mft.com",
+  "gloria@mft.com",
+]);
+
+const CANONICAL_EMAIL_NAMES: Record<string, string> = {
+  "admin@mft.com": "Super Admin",
+  "doaa@mft.com": "Doaa",
+  "gloria@mft.com": "Gloria",
+  "hr@mft.com": "HR Admin",
+};
+
+/**
+ * Resolves the canonical task actor role from email/role matching mft-admin's contract.
+ */
+export function resolveTaskActorRole(
+  user?: { email?: string | null; role?: string | null } | null,
+): TaskActorRole {
+  if (!user) return "worker";
+  const email = (user.email || "").trim().toLowerCase();
+  const role = (user.role || "").trim().toLowerCase();
+  if (email === "admin@mft.com" || role === "super_admin" || role === "admin") {
+    return "super_admin";
+  }
+  if (
+    ACCOUNT_MANAGER_EMAILS.has(email) ||
+    role === "ops_admin" ||
+    role.includes("account manager") ||
+    role.includes("account-manager") ||
+    role.includes("account_manager")
+  ) {
+    return "ops_admin";
+  }
+  if (email === "hr@mft.com" || role === "hr_admin") {
+    return "hr_admin";
+  }
+  return "worker";
+}
+
+/**
+ * Formats an email address into a clean human display label (e.g. doaa@mft.com -> "Doaa").
+ */
+export function formatEmailDisplayName(email?: string | null): string | null {
+  const clean = (email || "").trim().toLowerCase();
+  if (!clean) return null;
+  if (CANONICAL_EMAIL_NAMES[clean]) return CANONICAL_EMAIL_NAMES[clean];
+  const local = clean.split("@")[0] || "";
+  if (!local) return null;
+  const formatted = local
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+  return formatted || null;
+}
+
+/**
+ * Returns the clean display name of whoever assigned (or created) a task,
+ * preferring assignedByName -> formatted assignedByEmail -> createdByName -> formatted createdByEmail,
+ * or null for legacy tasks with no attribution recorded.
+ */
+export function getTaskAssignerLabel(
+  task: Partial<TaskRow> | null | undefined,
+): string | null {
+  if (!task) return null;
+  const assignedByName = typeof task.assignedByName === "string" ? task.assignedByName.trim() : "";
+  if (assignedByName) return assignedByName;
+  const fromAssignedEmail = formatEmailDisplayName(task.assignedByEmail);
+  if (fromAssignedEmail) return fromAssignedEmail;
+  const createdByName = typeof task.createdByName === "string" ? task.createdByName.trim() : "";
+  if (createdByName) return createdByName;
+  const fromCreatedEmail = formatEmailDisplayName(task.createdByEmail);
+  if (fromCreatedEmail) return fromCreatedEmail;
+  return null;
+}
+
+/**
+ * Compares two worker assignee ID lists as sets (order-insensitive, deduplicated).
+ */
+export function haveAssigneesChanged(
+  prevIds: readonly string[],
+  nextIds: readonly string[],
+): boolean {
+  const norm = (arr: readonly string[]) =>
+    Array.from(
+      new Set(
+        arr
+          .map((x) => String(x || "").trim())
+          .filter((x) => x.length > 0 && x.toLowerCase() !== "unassigned"),
+      ),
+    ).sort();
+  const a = norm(prevIds);
+  const b = norm(nextIds);
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure builder for initial task creation attribution fields (identical schema to mft-admin).
+ * Uses ISO string timestamps inside `assignmentHistory` (never serverTimestamp inside arrays).
+ */
+export function buildTaskCreateAttribution(params: {
+  actor: TaskAttributionActor;
+  assignedWorkerIds: readonly string[];
+  assignedWorkerName: string;
+  nowIso?: string;
+}): {
+  createdBy: string;
+  createdByEmail: string | null;
+  createdByName: string;
+  createdByRole: TaskActorRole;
+  assignedBy: string;
+  assignedByEmail: string | null;
+  assignedByName: string;
+  assignedByRole: TaskActorRole;
+  assignmentHistory: TaskAssignmentHistoryEntry[];
+} {
+  const email = (params.actor.email || "").trim().toLowerCase() || null;
+  const role = resolveTaskActorRole({ email, role: params.actor.role });
+  const name =
+    (params.actor.name || "").trim() ||
+    formatEmailDisplayName(email) ||
+    "Team Member";
+  const workerIds = Array.from(
+    new Set(
+      params.assignedWorkerIds
+        .map((x) => String(x || "").trim())
+        .filter((x) => x.length > 0 && x.toLowerCase() !== "unassigned"),
+    ),
+  );
+  const workerName = (params.assignedWorkerName || "").trim() || "Unassigned";
+  const iso = params.nowIso || new Date().toISOString();
+
+  return {
+    createdBy: params.actor.uid,
+    createdByEmail: email,
+    createdByName: name,
+    createdByRole: role,
+    assignedBy: params.actor.uid,
+    assignedByEmail: email,
+    assignedByName: name,
+    assignedByRole: role,
+    assignmentHistory: [
+      {
+        assignedBy: params.actor.uid,
+        assignedByEmail: email,
+        assignedByName: name,
+        assignedByRole: role,
+        assignedWorkerIds: workerIds,
+        assignedWorkerName: workerName,
+        assignedAt: iso,
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for task reassignment attribution fields.
+ * Returns null if assignees did not change (unless `force` is true),
+ * preserves immutable `createdBy*`, and caps `assignmentHistory` to the last 10 entries.
+ */
+export function buildTaskReassignAttribution(params: {
+  actor: TaskAttributionActor;
+  prevAssigneeIds?: readonly string[];
+  nextAssigneeIds: readonly string[];
+  nextAssignedWorkerName: string;
+  prevHistory?: readonly TaskAssignmentHistoryEntry[] | null;
+  force?: boolean;
+  nowIso?: string;
+}): {
+  assignedBy: string;
+  assignedByEmail: string | null;
+  assignedByName: string;
+  assignedByRole: TaskActorRole;
+  assignedWorkerIds: string[];
+  assignmentHistory: TaskAssignmentHistoryEntry[];
+} | null {
+  if (
+    !params.force &&
+    params.prevAssigneeIds &&
+    !haveAssigneesChanged(params.prevAssigneeIds, params.nextAssigneeIds)
+  ) {
+    return null;
+  }
+
+  const email = (params.actor.email || "").trim().toLowerCase() || null;
+  const role = resolveTaskActorRole({ email, role: params.actor.role });
+  const name =
+    (params.actor.name || "").trim() ||
+    formatEmailDisplayName(email) ||
+    "Team Member";
+  const nextIds = Array.from(
+    new Set(
+      params.nextAssigneeIds
+        .map((x) => String(x || "").trim())
+        .filter((x) => x.length > 0 && x.toLowerCase() !== "unassigned"),
+    ),
+  );
+  const nextName = (params.nextAssignedWorkerName || "").trim() || "Unassigned";
+  const iso = params.nowIso || new Date().toISOString();
+
+  const existing = Array.isArray(params.prevHistory) ? [...params.prevHistory] : [];
+  const nextEntry: TaskAssignmentHistoryEntry = {
+    assignedBy: params.actor.uid,
+    assignedByEmail: email,
+    assignedByName: name,
+    assignedByRole: role,
+    assignedWorkerIds: nextIds,
+    assignedWorkerName: nextName,
+    assignedAt: iso,
+  };
+  const cappedHistory = [...existing, nextEntry].slice(-ASSIGNMENT_HISTORY_LIMIT);
+
+  return {
+    assignedBy: params.actor.uid,
+    assignedByEmail: email,
+    assignedByName: name,
+    assignedByRole: role,
+    assignedWorkerIds: nextIds,
+    assignmentHistory: cappedHistory,
+  };
+}
 
 /**
  * Returns true if the worker profile belongs to an Admin or Account Manager.
@@ -220,6 +492,8 @@ export async function createTask(
     description: string;
     projectId?: string;
     projectName?: string;
+    accountId?: string | null;
+    accountName?: string | null;
     department?: string;
     priority?: string;
     assignedTo?: string | string[];
@@ -231,9 +505,24 @@ export async function createTask(
     subtasks?: Subtask[];
     createdBy: string;
     createdByName: string;
+    createdByEmail?: string | null;
+    createdByRole?: string | null;
     notificationMessage?: string;
   },
 ): Promise<string> {
+  const resolvedWorkerIds = data.assignedWorkerIds ?? assignedWorkerIds(data.assignedTo);
+  const resolvedWorkerName = data.assignedWorkerName || "Unassigned";
+  const attribution = buildTaskCreateAttribution({
+    actor: {
+      uid: data.createdBy,
+      email: data.createdByEmail,
+      name: data.createdByName,
+      role: data.createdByRole,
+    },
+    assignedWorkerIds: resolvedWorkerIds,
+    assignedWorkerName: resolvedWorkerName,
+  });
+
   const payload: Record<string, unknown> = {
     title: data.title.trim(),
     description: data.description.trim(),
@@ -241,15 +530,14 @@ export async function createTask(
     department: data.department || "general",
     photo: data.photo?.trim() || null,
     assignedTo: data.assignedTo ?? "",
-    assignedWorkerIds: data.assignedWorkerIds ?? assignedWorkerIds(data.assignedTo),
-    assignedWorkerName: data.assignedWorkerName || "Unassigned",
+    assignedWorkerIds: resolvedWorkerIds,
+    assignedWorkerName: resolvedWorkerName,
     priority: data.priority || "medium",
     status: "assigned",
     startDate: data.startDate ?? null,
     dueDate: data.dueDate ?? null,
     subtasks: data.subtasks || [],
-    createdBy: data.createdBy,
-    createdByName: data.createdByName,
+    ...attribution,
     createdAt: serverTimestamp(),
     assignedAt: serverTimestamp(),
   };
@@ -257,24 +545,32 @@ export async function createTask(
   if (data.projectId) {
     payload.projectId = data.projectId;
   }
+  if (data.accountId) {
+    payload.accountId = data.accountId;
+  }
+  if (data.accountName) {
+    payload.accountName = data.accountName;
+  }
 
   const docRef = await addDoc(collection(db, "tasks"), payload);
 
   // Send assignment alerts & Web Push to assigned workers
-  const targetWorkerIds = (data.assignedWorkerIds || assignedWorkerIds(data.assignedTo)).filter(
+  const targetWorkerIds = resolvedWorkerIds.filter(
     (wid) => wid && wid !== data.createdBy,
   );
   for (const workerId of targetWorkerIds) {
     await addDoc(collection(db, "alerts"), {
       recipients: [workerId],
       title: "New Task Assigned",
-      message: data.notificationMessage?.trim() || `${data.createdByName} assigned you to task: ${data.title}`,
+      message:
+        data.notificationMessage?.trim() ||
+        `${attribution.assignedByName} assigned you to task: ${data.title}`,
       type: "schedule",
       priority: data.priority || "medium",
       isRead: false,
       createdAt: serverTimestamp(),
       sentAt: serverTimestamp(),
-      sentBy: data.createdByName || "Team Member",
+      sentBy: attribution.assignedByName || "Team Member",
     }).catch(() => {});
   }
   if (targetWorkerIds.length > 0) {
@@ -283,7 +579,9 @@ export async function createTask(
         sendWebPushToWorkers(db, {
           recipientUids: targetWorkerIds,
           title: "New Task Assigned 📋",
-          body: data.notificationMessage?.trim() || `${data.createdByName} assigned you: ${data.title}`,
+          body:
+            data.notificationMessage?.trim() ||
+            `${attribution.assignedByName} assigned you: ${data.title}`,
           tab: "tasks",
           taskId: docRef.id,
         }),
@@ -306,11 +604,56 @@ export async function updateTask(
     priority?: string;
     currentUid?: string;
   },
+  reassign?: {
+    actor: TaskAttributionActor;
+    prevTask?: TaskRow | null;
+    nextAssigneeIds?: readonly string[];
+    nextAssignedWorkerName?: string;
+    force?: boolean;
+  },
 ): Promise<void> {
-  await updateDoc(doc(db, "tasks", taskId), {
+  const payload: Record<string, unknown> = {
     ...data,
     updatedAt: serverTimestamp(),
-  });
+  };
+
+  // Never allow client updates to overwrite immutable createdBy* fields
+  delete payload.createdBy;
+  delete payload.createdByEmail;
+  delete payload.createdByName;
+  delete payload.createdByRole;
+
+  if (reassign?.actor?.uid) {
+    const prevIds = reassign.prevTask ? getTaskAssigneeIds(reassign.prevTask) : undefined;
+    const nextIds =
+      reassign.nextAssigneeIds ??
+      (Array.isArray(data.assignedWorkerIds)
+        ? (data.assignedWorkerIds as string[])
+        : data.assignedTo !== undefined
+          ? assignedWorkerIds(data.assignedTo as string | string[])
+          : undefined);
+
+    if (nextIds) {
+      const nextName =
+        reassign.nextAssignedWorkerName ??
+        (typeof data.assignedWorkerName === "string"
+          ? data.assignedWorkerName
+          : reassign.prevTask?.assignedWorkerName || "Unassigned");
+      const attr = buildTaskReassignAttribution({
+        actor: reassign.actor,
+        prevAssigneeIds: prevIds,
+        nextAssigneeIds: nextIds,
+        nextAssignedWorkerName: nextName,
+        prevHistory: reassign.prevTask?.assignmentHistory,
+        force: reassign.force,
+      });
+      if (attr) {
+        Object.assign(payload, attr, { assignedAt: serverTimestamp() });
+      }
+    }
+  }
+
+  await updateDoc(doc(db, "tasks", taskId), payload);
 
   if (notification?.assignedWorkerIds && notification.assignedWorkerIds.length > 0) {
     const targets = notification.assignedWorkerIds.filter(

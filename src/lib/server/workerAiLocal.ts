@@ -8,10 +8,17 @@
 
 import type { WorkerAiContext } from "./workerAiContext";
 import { isArabicText, type WorkerAiAction } from "./workerAiGuard";
+import type { WorkerCreateTaskDraft } from "./workerAiTypes";
+import {
+  isWorkerTaskCreationIntent,
+  parseWorkerTaskDraftsFromPrompt,
+} from "./workerAiTaskParser";
 
 export interface WorkerLocalReply {
   reply: string;
   actions: WorkerAiAction[];
+  draft?: WorkerCreateTaskDraft | null;
+  drafts?: WorkerCreateTaskDraft[];
 }
 
 function fmtMinutes(mins: number, ar: boolean): string {
@@ -34,6 +41,51 @@ export function generateWorkerLocalReply(
 ): WorkerLocalReply {
   const text = String(message || "").trim();
   const ar = isArabicText(text);
+
+  // 0. Prompt-to-Task creation draft (English, Arabic, Franco-Arabic — strictly self-assigned, status="assigned")
+  if (isWorkerTaskCreationIntent(text)) {
+    const drafts = parseWorkerTaskDraftsFromPrompt(text, {
+      todayCairoYmd: ctx.todayCairoYmd,
+      projects: ctx.projects,
+      defaultDepartment: ctx.profile.department || "general",
+    });
+
+    if (drafts.length > 0) {
+      const summaryLines = drafts
+        .map((d, i) => {
+          const meta: string[] = [];
+          if (d.projectName) meta.push(d.projectName);
+          if (d.priority !== "medium") meta.push(d.priority);
+          if (d.dueDate) meta.push(`Due ${d.dueDate}`);
+          if (d.subtasks.length > 0) meta.push(`${d.subtasks.length} subtasks`);
+          const suffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
+          return `${drafts.length > 1 ? `${i + 1}. ` : "- "}**${d.title}**${suffix}`;
+        })
+        .join("\n");
+
+      const reply = ar
+        ? drafts.length === 1
+          ? `جهّزتلك مسودة المهمة تحت — راجع التفاصيل أو عدّلها واضغط **إنشاء المهمة** لإضافتها إلى مهامك:\n\n${summaryLines}`
+          : `جهّزتلك **${drafts.length} مسودات مهام** تحت — تقدر تعدل أي مهمة أو تضغط **إنشاء الكل** لإضافتها إلى مهامك:\n\n${summaryLines}`
+        : drafts.length === 1
+          ? `I prepared a task draft below (assigned to you · status **To Do**). Review or edit any field and click **Create Task** to save it:\n\n${summaryLines}`
+          : `I prepared **${drafts.length} task drafts** below (assigned to you · status **To Do**). Review or edit any card, or click **Create All** to save them:\n\n${summaryLines}`;
+
+      return {
+        reply,
+        actions: [{ type: "switch_tab", tab: "tasks", label: ar ? "فتح مهامي" : "Open My Tasks" }],
+        draft: drafts[0]!,
+        drafts,
+      };
+    }
+
+    return {
+      reply: ar
+        ? "أقدر أجهزلك مهمة جديدة فورًا! اكتب اسم المهمة (وممكن المشروع والأولوية وتاريخ التسليم)، مثلاً:\n- `اعمل تاسك تصميم بانر لمشروع Alpha بكرة عاجل`"
+        : "I can draft a new task for you right away! Include a title (and optional project, priority, or due date), for example:\n- `Create a high-priority task to review the landing page for Alpha tomorrow`",
+      actions: [{ type: "switch_tab", tab: "tasks", label: ar ? "فتح مهامي" : "Open My Tasks" }],
+    };
+  }
 
   // 1. Push notifications / iPhone / Android setup
   if (

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { ProjectRow, TaskRow } from "@/lib/worker/tasks";
+import { getTaskAssignerLabel, type ProjectRow, type TaskRow } from "@/lib/worker/tasks";
 import {
   getProjectAccent,
   getTaskDueStatus,
@@ -373,6 +373,30 @@ export default function TaskBoardView({
                           ) : null}
                         </div>
                       </div>
+
+                      {/* Subtle Account & Assigner Attribution */}
+                      {(() => {
+                        const assignerLabel = getTaskAssignerLabel(t);
+                        if (!assignerLabel && !t.accountName) return null;
+                        return (
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                            {t.accountName && (
+                              <span
+                                dir="auto"
+                                className="inline-flex max-w-[125px] items-center truncate rounded-md border border-indigo-200/80 bg-indigo-50/75 px-1.5 py-0.5 font-semibold text-indigo-700 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                                title={`Account: ${t.accountName}`}
+                              >
+                                Account: {t.accountName}
+                              </span>
+                            )}
+                            {assignerLabel && (
+                              <span className="truncate rounded-md border border-zinc-200/75 bg-zinc-50/80 px-1.5 py-0.5 font-medium text-zinc-600 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-300">
+                                Assigned by {assignerLabel}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Footer Inline Action (Strictly Assigned-Only / Admin / AM) */}
                       <div

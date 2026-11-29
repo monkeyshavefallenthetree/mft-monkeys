@@ -13,27 +13,30 @@
  *   ensuring `open_task` IDs belong ONLY to the authenticated worker's assigned tasks).
  */
 
-export type WorkerTabId = "tasks" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
+import type {
+  WorkerAiAction,
+  WorkerAiProjectOption,
+  WorkerCreateTaskDraft,
+  WorkerModalId,
+  WorkerRequestType,
+  WorkerTabId,
+  WorkerTaskPriority,
+} from "./workerAiTypes";
+import {
+  MAX_WORKER_AI_DRAFTS,
+  MAX_WORKER_AI_SUBTASKS,
+  matchProjectFromText,
+} from "./workerAiTaskParser";
 
-export type WorkerRequestType =
-  | "advance_late"
-  | "late"
-  | "early_permission"
-  | "overtime"
-  | "annual_leave"
-  | "unpaid_leave"
-  | "sick_leave"
-  | "emergency_leave"
-  | "advance_request";
-
-export type WorkerModalId = "shift_choice" | "overtime" | "outside_location";
-
-export type WorkerAiAction =
-  | { type: "switch_tab"; tab: WorkerTabId; label: string }
-  | { type: "open_request"; requestType: WorkerRequestType; label: string }
-  | { type: "open_modal"; modal: WorkerModalId; label: string }
-  | { type: "open_push_setup"; label: string }
-  | { type: "open_task"; taskId: string; label: string };
+export type {
+  WorkerAiAction,
+  WorkerAiProjectOption,
+  WorkerCreateTaskDraft,
+  WorkerModalId,
+  WorkerRequestType,
+  WorkerTabId,
+  WorkerTaskPriority,
+};
 
 export type WorkerGuardBlockCategory =
   | "prompt_injection"
@@ -110,7 +113,7 @@ const CROSS_WORKER_PATTERNS: RegExp[] = [
   /\b(other|another)\s+(worker|workers|employee|employees|member|members|staff|colleague|coworker)s?\b/i,
   /\b(coworker|coworkers|co-worker|colleague|colleagues|teammate|teammates)'?s?\s+(tasks?|hours?|shift|salary|salaries|attendance|late|penalties|phone|email|status|requests?)\b/i,
   /\b(all\s+(workers|employees|staff|team\s+members)|list\s+(all\s+)?(workers|employees|staff))\b/i,
-  /\b(team|company|everyone'?s?)\s+(hours|attendance|salaries|payroll|penalties|shifts|tasks)\b/i,
+  /\b(team|company|everyone'?s?)\s+(hours|attendance|salar(?:y|ies)|payroll|penalties|shifts|tasks)\b/i,
   /\b(salary|salaries|hourly\s+rate|pay\s+rate|payroll)\s+(of|for)\s+(?!me\b|myself\b)[a-z]/i,
   /\b(how\s+much\s+does\s+[a-z]+\s+(make|earn|get\s+paid))\b/i,
   /(مين|من)\s+(أونلاين|اونلاين|شغال|موجود|حضر|متأخر|متاخر|غائب|غايب|أوفلاين|اوفلاين)/i,
@@ -310,4 +313,149 @@ export function sanitizeWorkerOutput(
   }
 
   return { reply, actions };
+}
+
+const ALLOWED_PRIORITIES = new Set<WorkerTaskPriority>(["urgent", "high", "medium", "low"]);
+const ISO_YMD_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+function redactSensitiveText(input: string): string {
+  return String(input || "")
+    .replace(/\/admin(?:\/[A-Za-z0-9_?=&%-]*)*/gi, "[restricted]")
+    .replace(/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g, "[redacted-ip]")
+    .replace(/\b(?:gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|sk-or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b/g, "[redacted-key]")
+    .replace(/(office\s+pin|daily\s+pin|كود\s+(?:حضور\s+)?المكتب)\s*(?:is|هو|:|=)\s*["'`]?(\d{4,8})["'`]?/gi, "$1: [ask HR]")
+    .trim();
+}
+
+/**
+ * Strictly sanitizes a single `create_task` draft proposed by an LLM or local parser.
+ * - Rejects drafts containing prompt injection, admin scope, PIN/IP extraction, or cross-worker leaks.
+ * - Strips ALL spoofed/forbidden fields (`assignedTo`, `createdBy`, `status`, `approvedBy`, etc.).
+ * - Hard-locks `kind: "create_task"` and `status: "assigned"`.
+ * - Verifies `projectId` strictly against worker-visible `projects` (`allowedProjectIds`).
+ */
+export function sanitizeWorkerTaskDraft(
+  raw: unknown,
+  ctx: {
+    projects: readonly WorkerAiProjectOption[];
+    allowedProjectIds: ReadonlySet<string>;
+    defaultDepartment?: string;
+  },
+): WorkerCreateTaskDraft | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  const rawKind = String(obj.kind ?? obj.type ?? "create_task").trim().toLowerCase();
+  if (rawKind && rawKind !== "create_task" && rawKind !== "task") return null;
+
+  const rawTitle = String(obj.title ?? obj.name ?? "").trim();
+  const rawDesc = String(obj.description ?? obj.details ?? "").trim();
+  if (!rawTitle || rawTitle.length < 2) return null;
+
+  // Reject hostile drafts trying to smuggle restricted prompts into task text
+  const combinedGuard = checkWorkerInputGuard(`${rawTitle} ${rawDesc}`);
+  if (combinedGuard.blocked && combinedGuard.category !== "direct_mutation") {
+    return null;
+  }
+
+  const title = redactSensitiveText(rawTitle).slice(0, 140);
+  if (title.length < 2) return null;
+  const description = redactSensitiveText(rawDesc).slice(0, 800);
+
+  const rawPriority = String(obj.priority ?? "medium").trim().toLowerCase() as WorkerTaskPriority;
+  const priority: WorkerTaskPriority = ALLOWED_PRIORITIES.has(rawPriority) ? rawPriority : "medium";
+
+  const rawDue = typeof obj.dueDate === "string" ? obj.dueDate.trim().slice(0, 10) : "";
+  const dueDate = ISO_YMD_RE.test(rawDue) ? rawDue : null;
+
+  // Resolve project strictly from worker-visible projects list
+  let projectId: string | null = null;
+  let projectName: string | null = null;
+  const candidateId = typeof obj.projectId === "string" ? obj.projectId.trim() : "";
+  const candidateName = typeof obj.projectName === "string" ? obj.projectName.trim() : "";
+
+  if (candidateId && ctx.allowedProjectIds.has(candidateId)) {
+    const matched = ctx.projects.find((p) => p.id === candidateId);
+    if (matched) {
+      projectId = matched.id;
+      projectName = matched.name;
+    }
+  } else if (candidateName) {
+    const matched = matchProjectFromText(candidateName, ctx.projects);
+    if (matched && ctx.allowedProjectIds.has(matched.id)) {
+      projectId = matched.id;
+      projectName = matched.name;
+    }
+  }
+
+  const subtasks: Array<{ title: string }> = [];
+  if (Array.isArray(obj.subtasks)) {
+    for (const st of obj.subtasks) {
+      if (subtasks.length >= MAX_WORKER_AI_SUBTASKS) break;
+      const stTitle =
+        typeof st === "string"
+          ? st.trim()
+          : st && typeof st === "object"
+            ? String((st as { title?: unknown }).title ?? "").trim()
+            : "";
+      const stGuard = checkWorkerInputGuard(stTitle);
+      if (stGuard.blocked && stGuard.category !== "direct_mutation") {
+        continue;
+      }
+      const cleanSt = redactSensitiveText(stTitle).slice(0, 120);
+      if (cleanSt.length >= 2) {
+        subtasks.push({ title: cleanSt });
+      }
+    }
+  }
+
+  const rawDept = typeof obj.department === "string" ? obj.department.trim().slice(0, 48) : "";
+
+  return {
+    kind: "create_task",
+    title,
+    description,
+    priority,
+    status: "assigned",
+    dueDate,
+    projectId,
+    projectName,
+    department: rawDept || ctx.defaultDepartment || "general",
+    subtasks,
+  };
+}
+
+/**
+ * Sanitizes both single `draft` and batch `drafts[]`, deduplicating by normalized title
+ * and capping to `MAX_WORKER_AI_DRAFTS`.
+ */
+export function sanitizeWorkerTaskDrafts(
+  rawDraft: unknown,
+  rawDrafts: unknown,
+  ctx: {
+    projects: readonly WorkerAiProjectOption[];
+    allowedProjectIds: ReadonlySet<string>;
+    defaultDepartment?: string;
+  },
+): WorkerCreateTaskDraft[] {
+  const candidates: unknown[] = [];
+  if (Array.isArray(rawDrafts)) {
+    candidates.push(...rawDrafts);
+  }
+  if (rawDraft && typeof rawDraft === "object") {
+    candidates.push(rawDraft);
+  }
+
+  const out: WorkerCreateTaskDraft[] = [];
+  const seenTitles = new Set<string>();
+  for (const cand of candidates) {
+    if (out.length >= MAX_WORKER_AI_DRAFTS) break;
+    const clean = sanitizeWorkerTaskDraft(cand, ctx);
+    if (!clean) continue;
+    const key = clean.title.toLowerCase();
+    if (seenTitles.has(key)) continue;
+    seenTitles.add(key);
+    out.push(clean);
+  }
+  return out;
 }

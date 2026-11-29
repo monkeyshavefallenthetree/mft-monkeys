@@ -5,7 +5,9 @@ import type { Firestore } from "firebase/firestore";
 import { doc, updateDoc } from "firebase/firestore";
 import type { ProjectRow, Subtask, TaskRow, WorkerRow } from "@/lib/worker/tasks";
 import {
+  formatEmailDisplayName,
   getTaskAssigneeIds,
+  getTaskAssignerLabel,
   sanitizeSubtask,
   sanitizeSubtasks,
   updateTask,
@@ -29,6 +31,8 @@ interface Props {
   task: TaskRow | null;
   uid: string;
   workerName: string;
+  workerEmail?: string;
+  workerRole?: string;
   workers?: WorkerRow[];
   projects?: ProjectRow[];
   unreadChatCount?: number;
@@ -139,6 +143,8 @@ export default function TaskDetailDrawer({
   task,
   uid,
   workerName,
+  workerEmail,
+  workerRole,
   workers,
   projects = [],
   unreadChatCount = 0,
@@ -289,6 +295,17 @@ export default function TaskDetailDrawer({
               message: `${workerName || "Team Member"} granted you access & assigned you to task: ${task.title || "Task"}`,
             }
           : undefined,
+        {
+          actor: {
+            uid,
+            email: workerEmail,
+            name: workerName || "Team Member",
+            role: workerRole,
+          },
+          prevTask: task,
+          nextAssigneeIds: nextIds,
+          nextAssignedWorkerName: names || "Unassigned",
+        },
       );
       setSelectedNewWorkerId("");
       onTaskUpdated?.();
@@ -529,6 +546,16 @@ export default function TaskDetailDrawer({
               {task.department && (
                 <span className="rounded-lg border border-zinc-200/80 bg-white px-2 py-0.5 text-[11px] font-medium capitalize text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                   {task.department.replace(/-/g, " ")}
+                </span>
+              )}
+
+              {task.accountName && (
+                <span
+                  dir="auto"
+                  className="inline-flex max-w-[180px] items-center truncate rounded-lg border border-indigo-200/80 bg-indigo-50/80 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                  title={`Account: ${task.accountName}`}
+                >
+                  Account: {task.accountName}
                 </span>
               )}
             </div>
@@ -1095,11 +1122,37 @@ export default function TaskDetailDrawer({
                   <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                     Assigned By
                   </p>
-                  <p className="mt-1 truncate text-xs font-semibold text-zinc-900 dark:text-white">
-                    {String(
-                      task.createdByName || (task.createdBy === uid ? "You" : "Administration"),
-                    )}
-                  </p>
+                  {(() => {
+                    const assigner = getTaskAssignerLabel(task);
+                    const isSelfAssigner =
+                      (task.assignedBy && task.assignedBy === uid) ||
+                      (!task.assignedBy && task.createdBy === uid);
+                    const displayAssigner = isSelfAssigner
+                      ? "You"
+                      : assigner || "Administration";
+                    const creator =
+                      (typeof task.createdByName === "string" && task.createdByName.trim()) ||
+                      formatEmailDisplayName(task.createdByEmail);
+                    const showCreatorSub =
+                      Boolean(creator) &&
+                      Boolean(assigner) &&
+                      creator!.toLowerCase() !== assigner!.toLowerCase();
+                    return (
+                      <>
+                        <p
+                          className="mt-1 truncate text-xs font-semibold text-zinc-900 dark:text-white"
+                          title={task.assignedByEmail || displayAssigner}
+                        >
+                          {displayAssigner}
+                        </p>
+                        {showCreatorSub && (
+                          <p className="mt-0.5 truncate text-[10px] text-zinc-400 dark:text-zinc-500">
+                            Created by {task.createdBy === uid ? "You" : creator}
+                          </p>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 

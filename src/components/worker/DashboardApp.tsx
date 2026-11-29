@@ -3876,7 +3876,7 @@ export default function DashboardApp() {
                 db={firebaseClient.db}
                 uid={uid}
                 workerName={`${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() || uid}
-                workerEmail={profile.email}
+                workerEmail={firebaseClient.auth.currentUser?.email || profile.email}
                 workerRole={profile.role}
                 focusTaskId={focusTaskId}
                 onFocusTaskHandled={() => setFocusTaskId(null)}
@@ -6004,11 +6004,20 @@ export default function DashboardApp() {
         onClose={() => setOutsideLocationModalOpen(false)}
       />
 
-      {/* ── Restricted Personal AI Assistant (Approved Workers Only · Read-Only Navigation) ── */}
+      {/* ── Restricted Personal AI Assistant (Approved Workers Only · Self-Scoped) ── */}
       {uid && profile?.status === "approved" && (
         <WorkerAiAssistant
           auth={firebaseClient.auth}
+          db={firebaseClient.db}
+          uid={uid}
           workerFirstName={firstName}
+          workerFullName={
+            `${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() ||
+            (profile.email ?? "Team Member")
+          }
+          workerEmail={firebaseClient.auth.currentUser?.email || profile.email || ""}
+          workerRole={profile.role}
+          workerDepartment={profile.department}
           currentTab={tab}
           onShift={onShift}
           todayCompletedSession={todayCompletedSession}

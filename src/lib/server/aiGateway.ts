@@ -436,7 +436,7 @@ export async function callAiGateway(
  */
 export function extractMftActionsBlock(rawText: string): {
   reply: string;
-  parsed: { actions?: unknown[]; draft?: unknown } | null;
+  parsed: { actions?: unknown[]; draft?: unknown; drafts?: unknown[] } | null;
 } {
   const text = String(rawText ?? "");
   const match = /```mft-actions\s*([\s\S]*?)```/i.exec(text);
@@ -448,7 +448,11 @@ export function extractMftActionsBlock(rawText: string): {
 
   const reply = text.replace(/```mft-actions[\s\S]*?```/gi, "").trim();
   try {
-    const parsed = JSON.parse(match[1].trim()) as { actions?: unknown[]; draft?: unknown };
+    const parsed = JSON.parse(match[1].trim()) as {
+      actions?: unknown[];
+      draft?: unknown;
+      drafts?: unknown[];
+    };
     if (parsed && typeof parsed === "object") {
       return { reply, parsed };
     }

@@ -18,6 +18,7 @@ import {
   updateTask,
   deleteTask,
   getTaskAssigneeIds,
+  getTaskAssignerLabel,
   canUserManageTask,
   isWorkerAdminOrAccountManager,
   sanitizeSubtask,
@@ -945,13 +946,29 @@ export default function TasksPanel({
         );
         return;
       }
-      await updateTask(db, id, {
-        assignedTo: uid,
-        assignedWorkerName: workerName || "Team Member",
-        assignedWorkerIds: [uid],
-        status: "in-progress",
-        startedAt: serverTimestamp(),
-      });
+      await updateTask(
+        db,
+        id,
+        {
+          assignedTo: uid,
+          assignedWorkerName: workerName || "Team Member",
+          assignedWorkerIds: [uid],
+          status: "in-progress",
+          startedAt: serverTimestamp(),
+        },
+        undefined,
+        {
+          actor: {
+            uid,
+            email: workerEmail,
+            name: workerName || "Team Member",
+            role: workerRole,
+          },
+          prevTask: targetTask,
+          nextAssigneeIds: [uid],
+          nextAssignedWorkerName: workerName || "Team Member",
+        },
+      );
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
@@ -1026,12 +1043,21 @@ export default function TasksPanel({
       const assignedToVal =
         formAssignedWorkerIds.length === 1 ? formAssignedWorkerIds[0] : formAssignedWorkerIds;
 
+      const pAccountId =
+        typeof p?.accountId === "string" && p.accountId.trim() ? p.accountId.trim() : null;
+      const pAccountName =
+        (typeof p?.accountName === "string" && p.accountName.trim()) ||
+        (pAccountId && typeof p?.clientName === "string" && p.clientName.trim()) ||
+        null;
+
       if (modalMode === "create") {
         await createTask(db, {
           title: formTitle.trim(),
           description: formDesc.trim(),
           projectId: formProjectId || undefined,
           projectName: projName,
+          accountId: pAccountId,
+          accountName: pAccountName,
           department: formDept,
           priority: formPriority,
           assignedTo: assignedToVal,
@@ -1043,6 +1069,8 @@ export default function TasksPanel({
           subtasks: sanitizeSubtasks(formSubtasks),
           createdBy: uid,
           createdByName: workerName || "Team Member",
+          createdByEmail: workerEmail,
+          createdByRole: workerRole,
           notificationMessage: formNotificationMessage.trim() || undefined,
         });
         void notifyAdmins(db, {
@@ -1086,19 +1114,43 @@ export default function TasksPanel({
         if (formProjectId) {
           updateData.projectId = formProjectId;
           updateData.projectName = projName;
+          if (formProjectId !== (targetTask?.projectId || "")) {
+            updateData.accountId = pAccountId;
+            updateData.accountName = pAccountName;
+          }
         } else {
           updateData.projectId = null;
           updateData.projectName = "";
+          if (targetTask?.projectId) {
+            updateData.accountId = null;
+            updateData.accountName = null;
+          }
         }
 
-        await updateTask(db, editId, updateData, {
-          assignedWorkerIds: formAssignedWorkerIds,
-          senderName: workerName,
-          taskTitle: formTitle.trim(),
-          priority: formPriority,
-          currentUid: uid,
-          message: formNotificationMessage.trim() || undefined,
-        });
+        await updateTask(
+          db,
+          editId,
+          updateData,
+          {
+            assignedWorkerIds: formAssignedWorkerIds,
+            senderName: workerName,
+            taskTitle: formTitle.trim(),
+            priority: formPriority,
+            currentUid: uid,
+            message: formNotificationMessage.trim() || undefined,
+          },
+          {
+            actor: {
+              uid,
+              email: workerEmail,
+              name: workerName || "Team Member",
+              role: workerRole,
+            },
+            prevTask: targetTask,
+            nextAssigneeIds: formAssignedWorkerIds,
+            nextAssignedWorkerName: assignedNames || "Unassigned",
+          },
+        );
         void notifyAdmins(db, {
           targetRoles: ["super_admin", "ops_admin"],
           category: "task",
@@ -1181,6 +1233,16 @@ export default function TasksPanel({
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${projAccent.dot}`} aria-hidden />
                 <span className="truncate">{projLabel}</span>
+              </span>
+            )}
+
+            {task.accountName && (
+              <span
+                dir="auto"
+                className="inline-flex max-w-[140px] items-center truncate rounded-md border border-indigo-200/80 bg-indigo-50/75 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                title={`Account: ${task.accountName}`}
+              >
+                Account: {task.accountName}
               </span>
             )}
 
@@ -1316,11 +1378,18 @@ export default function TasksPanel({
               )}
             </span>
 
-            {task.createdBy && (
-              <span className="hidden text-zinc-400 sm:inline dark:text-zinc-500">
-                by {task.createdBy === uid ? "You" : task.createdByName || "Admin"}
-              </span>
-            )}
+            {(() => {
+              const assignerLabel = getTaskAssignerLabel(task);
+              if (!assignerLabel) return null;
+              const isSelf =
+                (task.assignedBy && task.assignedBy === uid) ||
+                (!task.assignedBy && task.createdBy === uid);
+              return (
+                <span className="inline-flex items-center gap-1 rounded-md border border-zinc-200/75 bg-zinc-50/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-300">
+                  Assigned by {isSelf ? "You" : assignerLabel}
+                </span>
+              );
+            })()}
           </div>
 
           {isRevision && (
@@ -2575,6 +2644,8 @@ export default function TasksPanel({
         task={drawerTask}
         uid={uid}
         workerName={workerName}
+        workerEmail={workerEmail}
+        workerRole={workerRole}
         workers={workers}
         projects={projects}
         unreadChatCount={drawerTask ? unreadChats.byTaskId[drawerTask.id] ?? 0 : 0}

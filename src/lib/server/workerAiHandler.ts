@@ -33,10 +33,16 @@ import {
 import {
   checkWorkerInputGuard,
   sanitizeWorkerOutput,
+  sanitizeWorkerTaskDrafts,
   type WorkerAiAction,
   type WorkerTabId,
 } from "./workerAiGuard";
 import { generateWorkerLocalReply } from "./workerAiLocal";
+import {
+  isWorkerTaskCreationIntent,
+  parseWorkerTaskDraftsFromPrompt,
+} from "./workerAiTaskParser";
+import type { WorkerCreateTaskDraft } from "./workerAiTypes";
 
 export const WORKER_AI_PER_MINUTE_LIMIT = 10;
 export const WORKER_AI_PER_DAY_LIMIT = 60;
@@ -170,6 +176,8 @@ export interface WorkerAiSuccessPayload {
   blocked?: boolean;
   mode: "llm" | "local" | "guardrail";
   actions: WorkerAiAction[];
+  draft?: WorkerCreateTaskDraft | null;
+  drafts?: WorkerCreateTaskDraft[];
 }
 
 export async function handleWorkerAiRequest(
@@ -271,16 +279,34 @@ export async function handleWorkerAiRequest(
     {
       systemPrompt,
       messages,
-      maxTokens: 650,
+      maxTokens: 780,
       temperature: 0.3,
       profile: "worker",
     },
     { fetchImpl, env },
   );
 
+  const draftSanitizeCtx = {
+    projects: ctx.projects,
+    allowedProjectIds: ctx.allowedProjectIds,
+    defaultDepartment: ctx.profile.department || "general",
+  };
+
   if (gw.ok && gw.text) {
     const { reply: rawReply, parsed } = extractMftActionsBlock(gw.text);
     const sanitized = sanitizeWorkerOutput(rawReply, parsed?.actions, ctx.allowedTaskIds);
+    let safeDrafts = sanitizeWorkerTaskDrafts(parsed?.draft, parsed?.drafts, draftSanitizeCtx);
+
+    // Automatic fallback extraction when the user asked to create task(s) but the LLM omitted a valid draft block
+    if (safeDrafts.length === 0 && isWorkerTaskCreationIntent(message)) {
+      const parsedFallback = parseWorkerTaskDraftsFromPrompt(message, {
+        todayCairoYmd: ctx.todayCairoYmd,
+        projects: ctx.projects,
+        defaultDepartment: ctx.profile.department || "general",
+      });
+      safeDrafts = sanitizeWorkerTaskDrafts(null, parsedFallback, draftSanitizeCtx);
+    }
+
     if (sanitized.reply.length > 0) {
       const fallbackActions =
         sanitized.actions.length > 0
@@ -297,6 +323,7 @@ export async function handleWorkerAiRequest(
         blocked: false,
         mode: "llm",
         actions: safeFallback.actions,
+        ...(safeDrafts.length > 0 ? { draft: safeDrafts[0]!, drafts: safeDrafts } : {}),
       };
       return NextResponse.json(payload, { status: 200, headers: { "Cache-Control": "no-store" } });
     }
@@ -305,12 +332,14 @@ export async function handleWorkerAiRequest(
   // 7. Deterministic bilingual local fallback (always works with zero API keys!)
   const local = generateWorkerLocalReply(message, ctx);
   const safeLocal = sanitizeWorkerOutput(local.reply, local.actions, ctx.allowedTaskIds);
+  const safeLocalDrafts = sanitizeWorkerTaskDrafts(local.draft, local.drafts, draftSanitizeCtx);
   const payload: WorkerAiSuccessPayload = {
     ok: true,
     reply: safeLocal.reply,
     blocked: false,
     mode: "local",
     actions: safeLocal.actions,
+    ...(safeLocalDrafts.length > 0 ? { draft: safeLocalDrafts[0]!, drafts: safeLocalDrafts } : {}),
   };
   return NextResponse.json(payload, { status: 200, headers: { "Cache-Control": "no-store" } });
 }
