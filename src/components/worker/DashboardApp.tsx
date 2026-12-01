@@ -81,7 +81,7 @@ import {
   resolveTodayPendingOvertimeMinutes,
   type AutoClockOutReason,
 } from "@/lib/worker/shiftLifecycle";
-import { getTaskAssigneeIds, type TaskRow } from "@/lib/worker/tasks";
+import { getTaskAssigneeIds, isWorkerAdminOrAccountManager, type TaskRow } from "@/lib/worker/tasks";
 import { taskDateToCairoYmd } from "@/lib/worker/taskFilters";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
 import TasksPanel from "./TasksPanel";
@@ -3924,7 +3924,13 @@ export default function DashboardApp() {
             }
             workerEmail={firebaseClient.auth.currentUser?.email || profile.email || ""}
             workerRole={profile.role}
-            isApprovedWorker={profile.status === "approved"}
+            isApprovedWorker={
+              profile.status === "approved" ||
+              isWorkerAdminOrAccountManager({
+                email: firebaseClient.auth.currentUser?.email || profile.email,
+                role: profile.role,
+              })
+            }
             initialProjectId={vaultFocusProjectId}
             onInitialProjectConsumed={() => setVaultFocusProjectId(null)}
           />

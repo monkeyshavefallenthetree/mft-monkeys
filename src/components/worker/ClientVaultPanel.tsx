@@ -127,9 +127,19 @@ export default function ClientVaultPanel({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (modalMode !== null) {
-      if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute("open", "");
+        }
+      }
+    } else if (dialog.open || dialog.hasAttribute("open")) {
+      try {
+        dialog.close();
+      } catch {
+        dialog.removeAttribute("open");
+      }
     }
   }, [modalMode]);
 
@@ -1134,7 +1144,7 @@ export default function ClientVaultPanel({
             e.clientY > rect.bottom;
           if (outside) setModalMode(null);
         }}
-        className="m-auto w-[min(38rem,calc(100vw-2rem))] max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200/90 bg-white p-0 text-zinc-900 shadow-2xl overscroll-contain backdrop:bg-zinc-950/55 backdrop:backdrop-blur-xs dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+        className="fixed inset-0 z-50 m-auto w-[min(38rem,calc(100vw-2rem))] max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200/90 bg-white p-0 text-zinc-900 shadow-2xl overscroll-contain backdrop:bg-zinc-950/55 backdrop:backdrop-blur-xs dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
       >
         {modalMode !== null && (
           <div className="p-6">

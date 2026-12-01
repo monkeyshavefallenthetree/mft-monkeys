@@ -845,6 +845,16 @@ test("Static Client Vault invariants: anti-spoofing attribution, zero serverTime
   const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
   assert.ok(dashSrc.includes("<ClientVaultPanel") && dashSrc.includes('label: "Client Vault"'), "DashboardApp must wire ClientVaultPanel and Client Vault nav tab");
   assert.ok(dashSrc.includes("onOpenProjectVault="), "DashboardApp must wire project Client Vault shortcuts");
+  assert.ok(
+    dashSrc.includes("isWorkerAdminOrAccountManager("),
+    "DashboardApp must grant Client Vault write access to Admin/AM accounts via isWorkerAdminOrAccountManager",
+  );
+
+  const vaultPanelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "ClientVaultPanel.tsx"), "utf8");
+  assert.ok(
+    vaultPanelSrc.includes("dialog.showModal()") && vaultPanelSrc.includes('dialog.setAttribute("open", "")'),
+    "ClientVaultPanel must safely wrap dialog.showModal() with try/catch open-attribute fallback",
+  );
 
   const panelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
   assert.ok(panelSrc.includes("onOpenProjectVault") && panelSrc.includes("Client Data"), "TasksPanel must expose Client Data shortcut on project chips");
