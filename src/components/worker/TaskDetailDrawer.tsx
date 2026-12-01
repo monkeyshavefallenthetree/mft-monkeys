@@ -346,15 +346,19 @@ export default function TaskDetailDrawer({
 
       const doneCount = updated.filter((s) => s.completed).length;
       const statusVerb = nextCompleted ? "completed" : "reopened";
+      const assigner = getTaskAssignerLabel(task);
+      const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "subtask_toggled",
         title: `Checklist Updated: ${task.title || "Task"}`,
-        body: `${workerName || "Team Member"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done).`,
+        body: `${workerName || "Team Member"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done)${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: task.id,
         projectId: task.projectId,
       });
@@ -402,15 +406,19 @@ export default function TaskDetailDrawer({
       onTaskUpdated?.();
       toast.success("Checklist item added");
 
+      const assigner = getTaskAssignerLabel(task);
+      const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "subtask_added",
         title: `Subtask Added: ${task.title || "Task"}`,
-        body: `${workerName || "Team Member"} added checklist item "${addedTitle}".`,
+        body: `${workerName || "Team Member"} added checklist item "${addedTitle}"${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: task.id,
         projectId: task.projectId,
       });

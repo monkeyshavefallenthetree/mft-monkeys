@@ -1070,7 +1070,24 @@ export default function WorkerNotificationCenter({
                                     </p>
 
                                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400 dark:text-zinc-500">
-                                      {item.sender && <span className="truncate max-w-[160px]">{item.sender}</span>}
+                                      {(() => {
+                                        const rawSender = item.sender?.trim() || "";
+                                        const isGenericSender = /^(system|admin|hr administration|hr|team)$/i.test(rawSender);
+                                        const assignerLabel =
+                                          item.assignedByName ||
+                                          (item.kind === "task" && rawSender && !isGenericSender ? rawSender : null);
+                                        if (assignerLabel) {
+                                          return (
+                                            <span className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                                              <span className="h-1.5 w-1.5 rounded-full bg-sky-500 dark:bg-sky-400" aria-hidden />
+                                              <span>Assigned by {assignerLabel}</span>
+                                            </span>
+                                          );
+                                        }
+                                        return rawSender ? (
+                                          <span className="truncate max-w-[160px]">{rawSender}</span>
+                                        ) : null;
+                                      })()}
                                       {item.badgeText && (
                                         <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                                           {item.badgeText}

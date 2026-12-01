@@ -134,6 +134,7 @@ import WorkerTodayHero from "./WorkerTodayHero";
 import WorkerCommandPalette, { type CommandPaletteProject } from "./WorkerCommandPalette";
 import WorkerWeeklyHoursCard from "./WorkerWeeklyHoursCard";
 import { notifyAdmins } from "@/lib/worker/adminNotifications";
+import { classifyAlert, resolveAlertAssignerName } from "@/lib/worker/notificationFeed";
 import { sendWebPushToWorkers, showBackgroundNotification } from "@/lib/worker/webPush";
 
 const MARKETING =
@@ -290,6 +291,12 @@ function alertBadgeClass(type: string | undefined): { cls: string; label: string
       return { cls: "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/60 dark:text-violet-400 dark:border-violet-900", label: "Penalty" };
     case "schedule":
       return { cls: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-400 dark:border-blue-900", label: "Schedule" };
+    case "task":
+    case "task_assigned":
+    case "task_updated":
+    case "task_approved":
+    case "task_rejected":
+      return { cls: "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800", label: "Task" };
     default:
       return { cls: "bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700", label: type ? type.toUpperCase() : "Info" };
   }
@@ -2337,19 +2344,48 @@ export default function DashboardApp() {
           if (!first) {
             const fresh = rows.filter((r) => !known.has(r.id) && !r.isRead);
             if (fresh[0]) {
+              const alert = fresh[0];
+              const meta = classifyAlert(alert);
+              const assigner = resolveAlertAssignerName(alert, meta.kind === "task");
+              const titleStr = alert.title || (meta.kind === "task" ? "New Task Assigned" : "New HR notice");
+              const rawMsg = (alert.message || "").trim();
+              const alreadyMentionsAssigner =
+                Boolean(assigner) &&
+                (titleStr.toLowerCase().includes(assigner!.toLowerCase()) ||
+                  rawMsg.toLowerCase().includes(assigner!.toLowerCase()));
+              const assignerSuffix =
+                assigner && !alreadyMentionsAssigner ? ` · Assigned by ${assigner}` : "";
+              const toastDesc =
+                fresh.length > 1
+                  ? `${rawMsg ? rawMsg.slice(0, 80) : ""}${assignerSuffix} (+${fresh.length - 1} more)`.trim()
+                  : `${rawMsg.slice(0, 110)}${assignerSuffix}`.trim() || undefined;
+              const bgBody =
+                `${rawMsg.slice(0, 120) || (meta.kind === "task" ? "You have a new task update." : "You have a new notice from HR.")}${assignerSuffix}`.trim();
+
               playTerminalBeep();
-              toast.info(fresh[0].title || "New HR notice", {
-                description: fresh.length > 1 ? `+${fresh.length - 1} more` : fresh[0].message?.slice(0, 120),
-                action: { label: "View", onClick: () => setTab("alerts") },
+              toast.info(titleStr, {
+                description: toastDesc,
+                action: {
+                  label: "View",
+                  onClick: () => {
+                    if (meta.taskId) {
+                      setFocusTaskId(meta.taskId);
+                      setTab("tasks");
+                    } else {
+                      setTab(meta.destinationTab);
+                    }
+                  },
+                },
               });
               if (document.visibilityState !== "visible") {
                 void showBackgroundNotification({
-                  title: fresh[0].title || "New HR notice",
-                  body: fresh[0].message?.slice(0, 140) || "You have a new notice from HR.",
-                  tab: "alerts",
-                  tag: `mft-alert-${fresh[0].id}`,
+                  title: titleStr,
+                  body: bgBody,
+                  tab: meta.destinationTab,
+                  taskId: meta.taskId,
+                  tag: `mft-alert-${alert.id}`,
                   dedupe: true,
-                  urgent: fresh[0].priority === "high" || fresh[0].type === "urgent" || fresh[0].type === "penalty",
+                  urgent: alert.priority === "high" || alert.type === "urgent" || alert.type === "penalty",
                 });
               }
             }
@@ -4360,7 +4396,10 @@ export default function DashboardApp() {
             ) : (
               <div className="space-y-3">
                 {alerts.map((a) => {
-                  const b = alertBadgeClass(a.type);
+                  const meta = classifyAlert(a);
+                  const isTaskAlert = meta.kind === "task";
+                  const b = alertBadgeClass(isTaskAlert ? "task_assigned" : a.type);
+                  const assigner = resolveAlertAssignerName(a, isTaskAlert);
                   return (
                     <div
                       key={a.id}
@@ -4369,10 +4408,16 @@ export default function DashboardApp() {
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className={`rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${b.cls}`}>
                             {b.label}
                           </span>
+                          {assigner && (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                              <span className="h-1.5 w-1.5 rounded-full bg-sky-500 dark:bg-sky-400" aria-hidden />
+                              <span>Assigned by {assigner}</span>
+                            </span>
+                          )}
                           {a.priority && (
                             <span className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wide">
                               · {a.priority}
@@ -4385,7 +4430,7 @@ export default function DashboardApp() {
                       </div>
 
                       <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                        {a.title || "HR Notice"}
+                        {a.title || (isTaskAlert ? "Task Update" : "HR Notice")}
                       </h3>
                       <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed whitespace-pre-wrap">
                         {a.message}
@@ -4397,17 +4442,35 @@ export default function DashboardApp() {
                         </div>
                       )}
 
-                      <div className="mt-4 flex items-center justify-between border-t border-zinc-100 pt-3 dark:border-zinc-800 text-xs text-zinc-500">
-                        <span>From: {String(a.sentBy || "HR Administration")}</span>
-                        {!a.isRead && (
-                          <button
-                            type="button"
-                            onClick={() => void onMarkRead(a.id)}
-                            className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 transition-colors cursor-pointer"
-                          >
-                            Mark as read
-                          </button>
-                        )}
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800 text-xs text-zinc-500">
+                        <span>
+                          {assigner
+                            ? `Assigned by: ${assigner}`
+                            : `From: ${String(a.sentBy || "HR Administration")}`}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {meta.taskId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFocusTaskId(meta.taskId!);
+                                setTab("tasks");
+                              }}
+                              className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-100 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25 transition-colors cursor-pointer"
+                            >
+                              Open task →
+                            </button>
+                          )}
+                          {!a.isRead && (
+                            <button
+                              type="button"
+                              onClick={() => void onMarkRead(a.id)}
+                              className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 transition-colors cursor-pointer"
+                            >
+                              Mark as read
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

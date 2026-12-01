@@ -13,6 +13,12 @@ export type AlertRow = {
   sentAt?: Timestamp;
   createdAt?: Timestamp;
   sentBy?: string;
+  taskId?: string;
+  projectId?: string;
+  projectName?: string;
+  assignedByName?: string;
+  assignedByEmail?: string;
+  assignedByRole?: string;
   hasPenalty?: boolean;
   penaltyApplied?: number;
   [k: string]: unknown;

@@ -814,15 +814,19 @@ export default function TasksPanel({
         status: "in-progress",
         startedAt: serverTimestamp(),
       });
+      const assigner = getTaskAssignerLabel(targetTask);
+      const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "task_started",
         title: `Task Started: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} started working on "${targetTask?.title || id}"${targetTask?.projectName ? ` (${targetTask.projectName})` : ""}.`,
+        body: `${workerName || "Team Member"} started working on "${targetTask?.title || id}"${targetTask?.projectName ? ` (${targetTask.projectName})` : ""}${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
       });
@@ -861,15 +865,19 @@ export default function TasksPanel({
       if (activeTask?.id === id) {
         setActiveTask((prev) => (prev ? { ...prev, status: "pending-approval" } : null));
       }
+      const assigner = getTaskAssignerLabel(targetTask);
+      const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "task_submitted_approval",
         title: `Task Submitted for Review: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} submitted "${targetTask?.title || id}" for approval.`,
+        body: `${workerName || "Team Member"} submitted "${targetTask?.title || id}" for approval${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
       });
@@ -916,15 +924,19 @@ export default function TasksPanel({
           prev ? { ...prev, status: "in-progress", submittedForApprovalAt: undefined } : null,
         );
       }
+      const assigner = getTaskAssignerLabel(targetTask);
+      const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "task_submission_undone",
         title: `Submission Reverted: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} reverted "${targetTask?.title || id}" back to In Progress for further edits.`,
+        body: `${workerName || "Team Member"} reverted "${targetTask?.title || id}" back to In Progress for further edits${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
       });
@@ -969,15 +981,19 @@ export default function TasksPanel({
           nextAssignedWorkerName: workerName || "Team Member",
         },
       );
+      const assigner = getTaskAssignerLabel(targetTask);
+      const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "task_claimed",
         title: `Task Claimed & Started: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} claimed and started "${targetTask?.title || id}".`,
+        body: `${workerName || "Team Member"} claimed and started "${targetTask?.title || id}"${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
+        assignedByName: assigner,
+        assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
       });
@@ -1051,7 +1067,7 @@ export default function TasksPanel({
         null;
 
       if (modalMode === "create") {
-        await createTask(db, {
+        const createdTaskId = await createTask(db, {
           title: formTitle.trim(),
           description: formDesc.trim(),
           projectId: formProjectId || undefined,
@@ -1073,15 +1089,19 @@ export default function TasksPanel({
           createdByRole: workerRole,
           notificationMessage: formNotificationMessage.trim() || undefined,
         });
+        const creatorLabel = workerName || "Team Member";
         void notifyAdmins(db, {
           targetRoles: ["super_admin", "ops_admin"],
           category: "task",
           eventType: "task_created_by_worker",
           title: `New Task Created: ${formTitle.trim()}`,
-          body: `${workerName || "Team Member"} created task "${formTitle.trim()}" (assigned to ${assignedNames || "team"})${projName ? ` in ${projName}` : ""}.`,
-          href: "/admin/tasks",
+          body: `${creatorLabel} created task "${formTitle.trim()}" (assigned to ${assignedNames || "team"})${projName ? ` in ${projName}` : ""} · Assigned by ${creatorLabel}.`,
+          href: `/admin/tasks?task=${encodeURIComponent(createdTaskId)}`,
           actorUid: uid,
-          actorName: workerName || "Team Member",
+          actorName: creatorLabel,
+          assignedByName: creatorLabel,
+          assignedByEmail: workerEmail || null,
+          taskId: createdTaskId,
           projectId: formProjectId || undefined,
         });
         toast.success("Task created & assigned", { description: `Assigned to ${assignedNames}` });
@@ -1137,6 +1157,10 @@ export default function TasksPanel({
             taskTitle: formTitle.trim(),
             priority: formPriority,
             currentUid: uid,
+            projectId: formProjectId || undefined,
+            projectName: projName || undefined,
+            assignedByEmail: workerEmail || null,
+            assignedByRole: workerRole || null,
             message: formNotificationMessage.trim() || undefined,
           },
           {
@@ -1151,15 +1175,19 @@ export default function TasksPanel({
             nextAssignedWorkerName: assignedNames || "Unassigned",
           },
         );
+        const assigner = getTaskAssignerLabel(targetTask);
+        const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
         void notifyAdmins(db, {
           targetRoles: ["super_admin", "ops_admin"],
           category: "task",
           eventType: "task_updated_by_worker",
           title: `Task Updated: ${formTitle.trim()}`,
-          body: `${workerName || "Team Member"} updated task "${formTitle.trim()}" (assigned to ${assignedNames || "team"}).`,
+          body: `${workerName || "Team Member"} updated task "${formTitle.trim()}" (assigned to ${assignedNames || "team"})${assigner ? ` · Assigned by ${assigner}` : ""}.`,
           href: `/admin/tasks?task=${encodeURIComponent(editId)}`,
           actorUid: uid,
           actorName: workerName || "Team Member",
+          assignedByName: assigner,
+          assignedByEmail: assignerEmail,
           taskId: editId,
           projectId: formProjectId || undefined,
         });

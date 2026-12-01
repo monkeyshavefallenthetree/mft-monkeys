@@ -11,6 +11,7 @@ import { cairoDayGap, cairoYmd, formatCairoTime } from "./cairoTime";
 import type { AlertRow } from "./alerts";
 import type { ChatNotification } from "./chatNotifications";
 import type { ExceptionRow } from "./exceptions";
+import { formatEmailDisplayName } from "./tasks";
 
 export type WorkerNotifFilter = "all" | "unread" | "chat_tasks" | "hr_shifts";
 
@@ -37,6 +38,8 @@ export interface WorkerNotificationItem {
   title: string;
   preview: string;
   sender?: string;
+  assignedByName?: string | null;
+  assignedByRole?: string | null;
   isRead: boolean;
   timestampMs: number;
   cairoDate: string;
@@ -45,6 +48,51 @@ export interface WorkerNotificationItem {
   destinationTab: "tasks" | "time" | "alerts" | "exceptions";
   taskId?: string;
   badgeText?: string;
+}
+
+const GENERIC_ALERT_SENDERS = new Set([
+  "system",
+  "admin",
+  "hr administration",
+  "hr",
+  "mft",
+  "mft studio",
+  "team",
+]);
+
+function normalizePersonLabel(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("@")) {
+    return formatEmailDisplayName(trimmed);
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves a human-readable assigner name (e.g. "Doaa", "Gloria", "Super Admin")
+ * from an `alerts` document, ignoring generic placeholders like "System" or bare "Admin".
+ */
+export function resolveAlertAssignerName(
+  a: AlertRow,
+  isTaskAlert?: boolean,
+): string | null {
+  const explicit = normalizePersonLabel(a.assignedByName);
+  if (explicit && !GENERIC_ALERT_SENDERS.has(explicit.toLowerCase())) {
+    return explicit;
+  }
+  const fromEmail = normalizePersonLabel(a.assignedByEmail);
+  if (fromEmail && !GENERIC_ALERT_SENDERS.has(fromEmail.toLowerCase())) {
+    return fromEmail;
+  }
+  if (isTaskAlert) {
+    const fallbackSender = normalizePersonLabel(a.sentBy);
+    if (fallbackSender && !GENERIC_ALERT_SENDERS.has(fallbackSender.toLowerCase())) {
+      return fallbackSender;
+    }
+  }
+  return null;
 }
 
 export type CairoTimeGroupKey = "today" | "yesterday" | "earlier";
@@ -93,15 +141,27 @@ function formatExceptionTypeLabel(type: string): string {
   return map[type] || type.replace(/_/g, " ");
 }
 
-function classifyAlert(a: AlertRow): {
+const LEGACY_TASK_TITLE_RE =
+  /\b(new task|task assigned|task updated|task approved|task rejected|task review|reassigned)\b/i;
+
+export function classifyAlert(a: AlertRow): {
   category: "chat_tasks" | "hr_shifts";
   kind: WorkerNotifKind;
   destinationTab: "tasks" | "time" | "alerts" | "exceptions";
   taskId?: string;
 } {
-  const t = String(a.type || "").toLowerCase();
+  const t = String(a.type || "").trim().toLowerCase();
   const taskId = typeof a.taskId === "string" && a.taskId.trim() ? a.taskId.trim() : undefined;
-  if (taskId || t === "task" || t === "task_assigned" || t === "task_approved" || t === "task_rejected") {
+  const hasAssignedBy = typeof a.assignedByName === "string" && a.assignedByName.trim().length > 0;
+  const titleText = String(a.title || "");
+  const isTaskType =
+    t === "task" ||
+    t === "task_assigned" ||
+    t === "task_updated" ||
+    t === "task_approved" ||
+    t === "task_rejected";
+
+  if (taskId || hasAssignedBy || isTaskType || LEGACY_TASK_TITLE_RE.test(titleText)) {
     return { category: "chat_tasks", kind: "task", destinationTab: "tasks", taskId };
   }
   if (a.hasPenalty || t === "penalty") {
@@ -170,15 +230,24 @@ export function buildWorkerNotificationFeed(params: {
         ? "Urgent"
         : undefined;
 
+    const isTaskAlert = meta.kind === "task";
+    const assignedByName = resolveAlertAssignerName(a, isTaskAlert);
+    const assignedByRole =
+      typeof a.assignedByRole === "string" && a.assignedByRole.trim()
+        ? a.assignedByRole.trim()
+        : null;
+
     items.push({
       id: `alert:${a.id}`,
       source: "alert",
       sourceId: a.id,
       category: meta.category,
       kind: meta.kind,
-      title: String(a.title || "HR Notice"),
-      preview: String(a.message || "").trim() || "Administrative update",
-      sender: a.sentBy ? String(a.sentBy) : "HR Administration",
+      title: String(a.title || (isTaskAlert ? "Task Update" : "HR Notice")),
+      preview: String(a.message || "").trim() || (isTaskAlert ? "Task notification" : "Administrative update"),
+      sender: a.sentBy ? String(a.sentBy) : assignedByName || "HR Administration",
+      assignedByName,
+      assignedByRole,
       isRead: Boolean(a.isRead),
       timestampMs: ts,
       cairoDate: cairoYmd(d),

@@ -106,6 +106,8 @@ const {
 const { isAlertForWorker } = await import("../src/lib/worker/alerts.ts");
 
 const {
+  classifyAlert,
+  resolveAlertAssignerName,
   buildWorkerNotificationFeed,
   filterWorkerNotifications,
   groupNotificationsByCairoDay,
@@ -1259,6 +1261,173 @@ await test("WorkerNotificationCenter UX & accessibility invariants hold", () => 
   const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
   assert.ok(cssSrc.includes(".mft-tab-btn"), "globals.css must define .mft-tab-btn");
   assert.ok(cssSrc.includes(".mft-no-scrollbar"), "globals.css must define .mft-no-scrollbar");
+});
+
+await test("classifyAlert & resolveAlertAssignerName route task alerts (new & legacy) into chat_tasks with AM attribution while keeping shift alerts in hr_shifts", () => {
+  // 1) New admin task_assigned alert -> chat_tasks / task / tasks tab + taskId
+  const newTask = classifyAlert({
+    id: "a1",
+    type: "task_assigned",
+    taskId: "task-123",
+    assignedByName: "Doaa",
+    assignedByRole: "ops_admin",
+    title: "New Task · Assigned by Doaa",
+    message: 'Doaa assigned you "Banner"',
+  });
+  assert.deepEqual(newTask, {
+    category: "chat_tasks",
+    kind: "task",
+    destinationTab: "tasks",
+    taskId: "task-123",
+  });
+
+  // 2) Worker-created alert (type: "schedule" for Firestore rules compat) WITH taskId & assignedByName -> chat_tasks
+  const workerScheduleWithTask = classifyAlert({
+    id: "a2",
+    type: "schedule",
+    taskId: "task-456",
+    assignedByName: "Gloria",
+    title: "New Task · Assigned by Gloria",
+  });
+  assert.equal(workerScheduleWithTask.category, "chat_tasks");
+  assert.equal(workerScheduleWithTask.kind, "task");
+  assert.equal(workerScheduleWithTask.destinationTab, "tasks");
+  assert.equal(workerScheduleWithTask.taskId, "task-456");
+
+  // 3) Legacy schedule alert with ONLY assignedByName (no taskId) -> chat_tasks
+  const onlyAssigner = classifyAlert({
+    id: "a3",
+    type: "schedule",
+    assignedByName: "Super Admin",
+    title: "Follow up",
+  });
+  assert.equal(onlyAssigner.category, "chat_tasks");
+  assert.equal(onlyAssigner.kind, "task");
+  assert.equal(onlyAssigner.destinationTab, "tasks");
+
+  // 4) Legacy schedule alert with task title ("New Task Assigned", "Task Approved", "Task Reassigned / Updated") -> chat_tasks
+  for (const title of [
+    "New Task Assigned",
+    "Task Updated",
+    "Task Reassigned / Updated",
+    "Task Approved",
+    "Task Rejected",
+    "Task Review Requested",
+  ]) {
+    const legacy = classifyAlert({ id: `leg-${title}`, type: "schedule", title, sentBy: "Doaa" });
+    assert.equal(legacy.category, "chat_tasks", `Legacy title "${title}" must route to chat_tasks`);
+    assert.equal(legacy.kind, "task");
+    assert.equal(legacy.destinationTab, "tasks");
+  }
+
+  // 5) Real shift/schedule alert MUST stay in hr_shifts -> destinationTab "time"
+  const realShift = classifyAlert({
+    id: "s1",
+    type: "schedule",
+    title: "Shift Reminder",
+    message: "Your shift starts at 10:00 Cairo",
+    sentBy: "HR Administration",
+  });
+  assert.deepEqual(realShift, {
+    category: "hr_shifts",
+    kind: "shift_schedule",
+    destinationTab: "time",
+  });
+
+  // 6) resolveAlertAssignerName extracts Doaa, Gloria, Super Admin, normalizes emails, and ignores generic placeholders
+  assert.equal(resolveAlertAssignerName({ id: "x1", assignedByName: "Doaa" }, true), "Doaa");
+  assert.equal(resolveAlertAssignerName({ id: "x2", assignedByName: "Gloria" }, true), "Gloria");
+  assert.equal(resolveAlertAssignerName({ id: "x3", assignedByName: "Super Admin" }, true), "Super Admin");
+  assert.equal(resolveAlertAssignerName({ id: "x4", assignedByEmail: "doaa@mft.com" }, true), "Doaa");
+  assert.equal(resolveAlertAssignerName({ id: "x5", sentBy: "gloria@mft.com" }, true), "Gloria");
+  assert.equal(resolveAlertAssignerName({ id: "x6", sentBy: "Doaa" }, true), "Doaa");
+  assert.equal(resolveAlertAssignerName({ id: "x7", sentBy: "System" }, true), null);
+  assert.equal(resolveAlertAssignerName({ id: "x8", sentBy: "Admin" }, true), null);
+  assert.equal(resolveAlertAssignerName({ id: "x9", sentBy: "HR Administration" }, true), null);
+  assert.equal(resolveAlertAssignerName({ id: "x10", sentBy: "Doaa" }, false), null, "Non-task alerts must not treat generic sentBy as task assigner");
+
+  // 7) buildWorkerNotificationFeed surfaces assignedByName & assignedByRole on WorkerNotificationItem
+  const nowMs = cairoAtYmdMinutes("2026-11-25", 12 * 60).getTime();
+  const feed = buildWorkerNotificationFeed({
+    uid: "worker-1",
+    nowMs,
+    alerts: [
+      {
+        id: "am-doaa",
+        type: "task_assigned",
+        taskId: "t-1",
+        assignedByName: "Doaa",
+        assignedByRole: "ops_admin",
+        title: "New Task · Assigned by Doaa",
+        message: 'Doaa assigned you "Landing Hero"',
+        sentBy: "Doaa",
+        isRead: false,
+        sentAt: { toDate: () => new Date(nowMs - 60_000) } as any,
+      },
+      {
+        id: "am-legacy",
+        type: "schedule",
+        title: "New Task Assigned",
+        message: "Gloria assigned you to task: Logo",
+        sentBy: "Gloria",
+        isRead: false,
+        sentAt: { toDate: () => new Date(nowMs - 120_000) } as any,
+      },
+      {
+        id: "shift-real",
+        type: "schedule",
+        title: "Friday Schedule Notice",
+        message: "Office opens at 10:00",
+        sentBy: "HR Administration",
+        isRead: false,
+        sentAt: { toDate: () => new Date(nowMs - 180_000) } as any,
+      },
+    ],
+    chatNotifications: [],
+  });
+  const doaaItem = feed.find((i) => i.sourceId === "am-doaa");
+  const legacyItem = feed.find((i) => i.sourceId === "am-legacy");
+  const shiftItem = feed.find((i) => i.sourceId === "shift-real");
+  assert.equal(doaaItem?.category, "chat_tasks");
+  assert.equal(doaaItem?.kind, "task");
+  assert.equal(doaaItem?.destinationTab, "tasks");
+  assert.equal(doaaItem?.assignedByName, "Doaa");
+  assert.equal(doaaItem?.assignedByRole, "ops_admin");
+
+  assert.equal(legacyItem?.category, "chat_tasks");
+  assert.equal(legacyItem?.kind, "task");
+  assert.equal(legacyItem?.assignedByName, "Gloria");
+
+  assert.equal(shiftItem?.category, "hr_shifts");
+  assert.equal(shiftItem?.kind, "shift_schedule");
+  assert.equal(shiftItem?.destinationTab, "time");
+  assert.equal(shiftItem?.assignedByName, null);
+});
+
+await test("Worker task alerts, live toasts, NotificationCenter pills & worker->admin notifications carry assigner attribution", () => {
+  const ncSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerNotificationCenter.tsx"), "utf8");
+  assert.ok(ncSrc.includes("Assigned by {assignerLabel}"), "WorkerNotificationCenter must render prominent Assigned by <AM> pill");
+  assert.ok(ncSrc.includes("bg-sky-50") && ncSrc.includes("text-sky-700"), "Assigned by pill must use crisp sky accent styling");
+
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes("resolveAlertAssignerName"), "DashboardApp live toast & alerts must resolve assigner name");
+  assert.ok(dashSrc.includes("· Assigned by ${assigner}"), "DashboardApp live toast & background desktop alert must append · Assigned by <AM>");
+
+  const tasksLibSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "tasks.ts"), "utf8");
+  assert.ok(tasksLibSrc.includes('type: "schedule"'), "Worker-written alerts must preserve type: 'schedule' for Firestore rules compatibility");
+  assert.ok(tasksLibSrc.includes("assignedByName: actorLabel") && tasksLibSrc.includes("assignedByName: senderLabel"), "Worker createTask & updateTask alerts must persist assignedByName");
+  assert.ok(tasksLibSrc.includes("taskId: docRef.id") && tasksLibSrc.includes("taskId,"), "Worker createTask & updateTask alerts must include taskId");
+
+  const adminNotifSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "adminNotifications.ts"), "utf8");
+  assert.ok(adminNotifSrc.includes("assignedByName?: string | null") && adminNotifSrc.includes("assignedByName: input.assignedByName ?? null"), "adminNotifications.ts must accept and write assignedByName");
+
+  const tasksPanelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  const assignerNotifyMatches = tasksPanelSrc.match(/Assigned by \$\{/g) ?? [];
+  assert.ok(assignerNotifyMatches.length >= 5, `TasksPanel notifyAdmins calls must include · Assigned by <AM> (found ${assignerNotifyMatches.length})`);
+  assert.ok(tasksPanelSrc.includes("assignedByName: assigner"), "TasksPanel must pass assignedByName on worker->admin task notifications");
+
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskDetailDrawer.tsx"), "utf8");
+  assert.ok(drawerSrc.includes("assignedByName: assigner"), "TaskDetailDrawer must pass assignedByName on subtask admin notifications");
 });
 
 /* ─────────────────── [8] Round-5 Worker Studio UX & 7-Day Cairo Weekly Hours ─────────────────── */

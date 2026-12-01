@@ -23,6 +23,8 @@ export interface NotifyAdminsInput {
   href: string;
   actorUid?: string;
   actorName?: string;
+  assignedByName?: string | null;
+  assignedByEmail?: string | null;
   entityId?: string;
   projectId?: string;
   taskId?: string;
@@ -71,6 +73,8 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
     href: input.href,
     actorUid: input.actorUid ?? null,
     actorName: input.actorName ?? null,
+    assignedByName: input.assignedByName ?? null,
+    assignedByEmail: input.assignedByEmail ?? null,
     entityId: input.entityId ?? null,
     projectId: input.projectId ?? null,
     taskId: input.taskId ?? null,

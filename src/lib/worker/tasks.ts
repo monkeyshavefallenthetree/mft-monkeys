@@ -554,23 +554,39 @@ export async function createTask(
 
   const docRef = await addDoc(collection(db, "tasks"), payload);
 
-  // Send assignment alerts & Web Push to assigned workers
+  // Send assignment alerts & Web Push to assigned workers.
+  // Keep `type: "schedule"` on worker-created `alerts` docs for strict compatibility
+  // with deployed Firestore rules while attaching full task & assigner attribution fields.
   const targetWorkerIds = resolvedWorkerIds.filter(
     (wid) => wid && wid !== data.createdBy,
   );
+  const actorLabel = attribution.assignedByName || "Team Member";
+  const customNote = data.notificationMessage?.trim() || "";
+  const alertTitle = `New Task · Assigned by ${actorLabel}`;
+  const projectSuffix = data.projectName ? ` (${data.projectName})` : "";
+  const alertMessage = customNote
+    ? customNote.toLowerCase().includes(actorLabel.toLowerCase())
+      ? customNote
+      : `${actorLabel} assigned you "${data.title.trim()}"${projectSuffix} — ${customNote}`
+    : `${actorLabel} assigned you "${data.title.trim()}"${projectSuffix}`;
   for (const workerId of targetWorkerIds) {
     await addDoc(collection(db, "alerts"), {
       recipients: [workerId],
-      title: "New Task Assigned",
-      message:
-        data.notificationMessage?.trim() ||
-        `${attribution.assignedByName} assigned you to task: ${data.title}`,
+      title: alertTitle,
+      message: alertMessage,
       type: "schedule",
       priority: data.priority || "medium",
       isRead: false,
+      hasPenalty: false,
+      taskId: docRef.id,
+      ...(data.projectId ? { projectId: data.projectId } : {}),
+      ...(data.projectName ? { projectName: data.projectName } : {}),
+      assignedByName: actorLabel,
+      ...(attribution.assignedByEmail ? { assignedByEmail: attribution.assignedByEmail } : {}),
+      assignedByRole: attribution.assignedByRole,
       createdAt: serverTimestamp(),
       sentAt: serverTimestamp(),
-      sentBy: attribution.assignedByName || "Team Member",
+      sentBy: actorLabel,
     }).catch(() => {});
   }
   if (targetWorkerIds.length > 0) {
@@ -578,10 +594,8 @@ export async function createTask(
       .then(({ sendWebPushToWorkers }) =>
         sendWebPushToWorkers(db, {
           recipientUids: targetWorkerIds,
-          title: "New Task Assigned 📋",
-          body:
-            data.notificationMessage?.trim() ||
-            `${attribution.assignedByName} assigned you: ${data.title}`,
+          title: `${alertTitle} 📋`,
+          body: alertMessage,
           tab: "tasks",
           taskId: docRef.id,
         }),
@@ -603,6 +617,10 @@ export async function updateTask(
     taskTitle?: string;
     priority?: string;
     currentUid?: string;
+    projectId?: string;
+    projectName?: string;
+    assignedByEmail?: string | null;
+    assignedByRole?: string | null;
   },
   reassign?: {
     actor: TaskAttributionActor;
@@ -659,20 +677,53 @@ export async function updateTask(
     const targets = notification.assignedWorkerIds.filter(
       (wid) => wid && wid !== notification.currentUid,
     );
-    const bodyMsg =
-      notification.message?.trim() ||
-      `${notification.senderName || "Team"} updated task: ${notification.taskTitle || "Task"}`;
+    const assignerEmail =
+      (reassign?.actor?.email || notification.assignedByEmail || "").trim().toLowerCase() || null;
+    const assignerRole =
+      notification.assignedByRole ||
+      (reassign?.actor ? resolveTaskActorRole(reassign.actor) : null);
+    const senderLabel =
+      (reassign?.actor?.name || "").trim() ||
+      (notification.senderName || "").trim() ||
+      formatEmailDisplayName(assignerEmail) ||
+      "Team Member";
+    const taskTitleText = (notification.taskTitle || "").trim() || "Task";
+    const projId =
+      notification.projectId ||
+      (typeof data.projectId === "string" ? data.projectId : undefined) ||
+      reassign?.prevTask?.projectId ||
+      undefined;
+    const projName =
+      notification.projectName ||
+      (typeof data.projectName === "string" ? data.projectName : undefined) ||
+      reassign?.prevTask?.projectName ||
+      undefined;
+    const projSuffix = projName ? ` (${projName})` : "";
+    const customMsg = notification.message?.trim() || "";
+    const bodyMsg = customMsg
+      ? customMsg.toLowerCase().includes(senderLabel.toLowerCase())
+        ? customMsg
+        : `${senderLabel} updated "${taskTitleText}"${projSuffix} — ${customMsg}`
+      : `${senderLabel} reassigned / updated "${taskTitleText}"${projSuffix}`;
+    const alertTitle = `Task Updated · Assigned by ${senderLabel}`;
     for (const workerId of targets) {
       await addDoc(collection(db, "alerts"), {
         recipients: [workerId],
-        title: "Task Reassigned / Updated",
+        title: alertTitle,
         message: bodyMsg,
         type: "schedule",
         priority: notification.priority || "medium",
         isRead: false,
+        hasPenalty: false,
+        taskId,
+        ...(projId ? { projectId: projId } : {}),
+        ...(projName ? { projectName: projName } : {}),
+        assignedByName: senderLabel,
+        ...(assignerEmail ? { assignedByEmail: assignerEmail } : {}),
+        ...(assignerRole ? { assignedByRole: assignerRole } : {}),
         createdAt: serverTimestamp(),
         sentAt: serverTimestamp(),
-        sentBy: notification.senderName || "Team Member",
+        sentBy: senderLabel,
       }).catch(() => {});
     }
     if (targets.length > 0) {
@@ -680,7 +731,7 @@ export async function updateTask(
         .then(({ sendWebPushToWorkers }) =>
           sendWebPushToWorkers(db, {
             recipientUids: targets,
-            title: "Task Updated 📋",
+            title: `${alertTitle} 📋`,
             body: bodyMsg,
             tab: "tasks",
             taskId,

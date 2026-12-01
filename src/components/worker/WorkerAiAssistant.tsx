@@ -391,10 +391,12 @@ export default function WorkerAiAssistant({
           category: "task",
           eventType: "task_created_by_worker",
           title: `New Task Created: ${cleanTitle}`,
-          body: `${actorName} created task "${cleanTitle}" (assigned to ${actorName})${projName ? ` in ${projName}` : ""}.`,
+          body: `${actorName} created task "${cleanTitle}" (assigned to ${actorName})${projName ? ` in ${projName}` : ""} · Assigned by ${actorName}.`,
           href: `/admin/tasks?task=${encodeURIComponent(createdId)}`,
           actorUid: uid,
           actorName,
+          assignedByName: actorName,
+          assignedByEmail: actorEmail,
           taskId: createdId,
           projectId: matchedProject?.id || undefined,
         });
