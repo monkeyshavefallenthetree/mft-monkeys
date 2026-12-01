@@ -3,13 +3,29 @@
 import { useEffect, useRef, useState } from "react";
 import type { Firestore } from "firebase/firestore";
 import { doc, updateDoc } from "firebase/firestore";
-import type { ProjectRow, Subtask, TaskRow, WorkerRow } from "@/lib/worker/tasks";
+import type {
+  BriefStrategyItem,
+  ProjectRow,
+  TaskEditItem,
+  TaskRow,
+  TaskSubmissionItem,
+  WorkerRow,
+} from "@/lib/worker/tasks";
 import {
   formatEmailDisplayName,
   getTaskAssigneeIds,
   getTaskAssignerLabel,
-  sanitizeSubtask,
+  getTaskBriefItems,
+  getTaskEditsForSubmission,
+  getUnresolvedSherifEdits,
+  isSherifEdit,
+  sanitizeBriefItem,
+  sanitizeBriefItems,
+  sanitizeHttpUrl,
+  sanitizeSubmission,
+  sanitizeSubmissions,
   sanitizeSubtasks,
+  sanitizeTaskEdits,
   updateTask,
 } from "@/lib/worker/tasks";
 import {
@@ -46,16 +62,17 @@ interface Props {
   onClaimTask?: (taskId: string) => Promise<void>;
   onEditTask?: (task: TaskRow) => void;
   onOpenProjectChat?: (projectId: string) => void;
+  onOpenProjectVault?: (projectId: string) => void;
   onNewAdminMessage?: () => void;
   onTaskUpdated?: () => void;
 }
 
 const STATUS_CONFIG: Record<
-  "assigned" | "in-progress" | "pending-approval" | "completed",
+  "assigned" | "in-progress" | "edit" | "pending-approval" | "completed",
   { label: string; badge: string; dot: string }
 > = {
   assigned: {
-    label: "To Do",
+    label: "Assigned",
     badge:
       "border-sky-200/80 bg-sky-50/80 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300",
     dot: "bg-sky-500",
@@ -63,14 +80,20 @@ const STATUS_CONFIG: Record<
   "in-progress": {
     label: "In Progress",
     badge:
-      "border-amber-200/80 bg-amber-50/80 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300",
-    dot: "bg-amber-500",
+      "border-blue-200/80 bg-blue-50/80 text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300",
+    dot: "bg-blue-500",
   },
-  "pending-approval": {
-    label: "In Review",
+  edit: {
+    label: "AM Edit",
     badge:
       "border-violet-200/80 bg-violet-50/80 text-violet-700 dark:border-violet-900/60 dark:bg-violet-950/50 dark:text-violet-300",
     dot: "bg-violet-500",
+  },
+  "pending-approval": {
+    label: "Review by Sherif",
+    badge:
+      "border-amber-200/80 bg-amber-50/80 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300",
+    dot: "bg-amber-500",
   },
   completed: {
     label: "Completed",
@@ -111,9 +134,10 @@ const PRIORITY_CONFIG: Record<
 };
 
 const WORKFLOW_STEPS = [
-  { id: "assigned", label: "To Do" },
+  { id: "assigned", label: "Assigned" },
   { id: "in-progress", label: "In Progress" },
-  { id: "pending-approval", label: "In Review" },
+  { id: "edit", label: "AM Edit" },
+  { id: "pending-approval", label: "Review by Sherif" },
   { id: "completed", label: "Completed" },
 ] as const;
 
@@ -131,11 +155,21 @@ function formatStartDate(val: unknown): { formatted: string; hasStart: boolean }
   };
 }
 
+function formatCairoTimestamp(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-US", {
+    timeZone: "Africa/Cairo",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function formatExternalUrl(url?: string): string {
-  if (!url) return "";
-  const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+  return sanitizeHttpUrl(url) ?? "";
 }
 
 export default function TaskDetailDrawer({
@@ -157,10 +191,11 @@ export default function TaskDetailDrawer({
   onClaimTask,
   onEditTask,
   onOpenProjectChat,
+  onOpenProjectVault,
   onNewAdminMessage,
   onTaskUpdated,
 }: Props) {
-  const [activeTab, setActiveTab] = useState<"details" | "chat">("details");
+  const [activeTab, setActiveTab] = useState<"overview" | "deliverables" | "chat">("overview");
   const [lightboxPhoto, setLightboxPhoto] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
@@ -171,11 +206,17 @@ export default function TaskDetailDrawer({
   const [editDesc, setEditDesc] = useState("");
   const [editLink, setEditLink] = useState("");
   const [subtasksBusy, setSubtasksBusy] = useState(false);
+  const [newSubTitle, setNewSubTitle] = useState("");
+  const [newSubLink, setNewSubLink] = useState("");
+  const [newSubDesc, setNewSubDesc] = useState("");
+  const [submissionsBusy, setSubmissionsBusy] = useState(false);
+  const [editsBusy, setEditsBusy] = useState(false);
   const [selectedNewWorkerId, setSelectedNewWorkerId] = useState("");
   const [accessBusy, setAccessBusy] = useState(false);
 
   const lightboxDialogRef = useRef<HTMLDialogElement>(null);
-  const detailsTabRef = useRef<HTMLButtonElement>(null);
+  const overviewTabRef = useRef<HTMLButtonElement>(null);
+  const deliverablesTabRef = useRef<HTMLButtonElement>(null);
   const chatTabRef = useRef<HTMLButtonElement>(null);
 
   // Sync native <dialog> lightbox (modern-web-guidance: dialog)
@@ -321,62 +362,135 @@ export default function TaskDetailDrawer({
     }
   };
 
-  const subtasksList: Subtask[] = task.subtasks || [];
-  const completedSubtasksCount = subtasksList.filter((s) => s.completed).length;
-  const subtasksPercent =
-    subtasksList.length > 0 ? Math.round((completedSubtasksCount / subtasksList.length) * 100) : 0;
+  const briefItemsList: BriefStrategyItem[] = getTaskBriefItems(task);
+  const submissionsList: TaskSubmissionItem[] = sanitizeSubmissions(task.submissions);
+  const allEdits: TaskEditItem[] = sanitizeTaskEdits(task.edits);
+  const sherifEdits = allEdits.filter((e) => isSherifEdit(e));
+  const unresolvedSherifEdits = getUnresolvedSherifEdits(task);
+  const unresolvedEditsCount = allEdits.filter((e) => !e.resolved).length;
+  const hasSherifFeedback = Boolean(task.returnedBySherif) || sherifEdits.length > 0;
+  const showEditsBanner = hasSherifFeedback || allEdits.length > 0;
 
-  const handleToggleSubtask = async (subtaskId: string) => {
-    if (!canManage) {
+  const teamNamesForAlert = (() => {
+    const names = assigneeIds
+      .map((id) => {
+        if (id === uid) return workerName || "Team Member";
+        const w = (workers || []).find((x) => x.id === id);
+        return w ? `${w.firstName || ""} ${w.lastName || ""}`.trim() : "";
+      })
+      .filter(Boolean);
+    return names.length > 0 ? names : [workerName || "Team Member"];
+  })();
+
+  const handleToggleEditResolved = async (editId: string) => {
+    if (!canManage || statusKey === "completed") {
       toast.warning("للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
       return;
     }
-    if (subtasksBusy) return;
-    setSubtasksBusy(true);
+    if (editsBusy) return;
+    setEditsBusy(true);
     try {
-      const current = sanitizeSubtasks(task.subtasks);
-      const targetSt = current.find((s) => s.id === subtaskId);
-      const nextCompleted = targetSt ? !targetSt.completed : true;
-      const updated = current.map((item) =>
-        item.id === subtaskId ? { ...item, completed: !item.completed } : item,
+      const current = sanitizeTaskEdits(task.edits);
+      const actor = workerName || "Team Member";
+      const nowIso = new Date().toISOString();
+      const updated = sanitizeTaskEdits(
+        current.map((ed) => {
+          if (ed.id !== editId) return ed;
+          const nextResolved = !ed.resolved;
+          return {
+            ...ed,
+            resolved: nextResolved,
+            resolvedAt: nextResolved ? nowIso : undefined,
+            resolvedByName: nextResolved ? actor : undefined,
+          };
+        }),
       );
-      await updateDoc(doc(db, "tasks", task.id), { subtasks: sanitizeSubtasks(updated) });
-      task.subtasks = updated;
+      await updateDoc(doc(db, "tasks", task.id), { edits: updated });
+      task.edits = updated;
       onTaskUpdated?.();
+      toast.success("Edit status updated");
+    } catch {
+      toast.error("Failed to update edit status");
+    } finally {
+      setEditsBusy(false);
+    }
+  };
 
-      const doneCount = updated.filter((s) => s.completed).length;
-      const statusVerb = nextCompleted ? "completed" : "reopened";
+  const handleAddSubmission = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManage || statusKey === "completed") {
+      toast.warning("للعرض فقط — التعديل متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر");
+      return;
+    }
+    if (!newSubTitle.trim() || submissionsBusy) return;
+    const safeLink = newSubLink.trim() ? sanitizeHttpUrl(newSubLink) : null;
+    if (newSubLink.trim() && !safeLink) {
+      toast.warning("Invalid URL — only http:// and https:// links are allowed.");
+      return;
+    }
+    setSubmissionsBusy(true);
+    try {
+      const actor = workerName || "Team Member";
+      const addedTitle = newSubTitle.trim();
+      const current = sanitizeSubmissions(task.submissions);
+      const nextItem = sanitizeSubmission({
+        id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: addedTitle,
+        link: safeLink ?? undefined,
+        description: newSubDesc.trim() || undefined,
+        submittedByUid: uid,
+        submittedByName: actor,
+        submittedAt: new Date().toISOString(),
+      });
+      const updated = sanitizeSubmissions([...current, nextItem]);
+      await updateDoc(doc(db, "tasks", task.id), { submissions: updated });
+      task.submissions = updated;
+      setNewSubTitle("");
+      setNewSubLink("");
+      setNewSubDesc("");
+      onTaskUpdated?.();
+      toast.success("Submission added");
+
       const assigner = getTaskAssignerLabel(task);
       const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
-        eventType: "subtask_toggled",
-        title: `Checklist Updated: ${task.title || "Task"}`,
-        body: `${workerName || "Team Member"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done)${assigner ? ` · Assigned by ${assigner}` : ""}.`,
+        eventType: "task_submission_added",
+        title: `New Deliverable Added: ${task.title || "Task"}`,
+        body: `${actor} added deliverable "${addedTitle}"${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
-        actorName: workerName || "Team Member",
+        actorName: actor,
         assignedByName: assigner,
         assignedByEmail: assignerEmail,
         taskId: task.id,
         projectId: task.projectId,
+        taskStage: statusKey,
+        workerNames: teamNamesForAlert,
       });
-
-      const coWorkers = assigneeIds.filter((id) => id !== uid);
-      if (coWorkers.length > 0) {
-        void sendWebPushToWorkers(db, {
-          recipientUids: coWorkers,
-          title: `Checklist Updated: ${task.title || "Task"}`,
-          body: `${workerName || "Teammate"} ${statusVerb} "${targetSt?.title || "subtask"}" (${doneCount}/${updated.length} done).`,
-          tab: "tasks",
-          taskId: task.id,
-        });
-      }
     } catch {
-      toast.error("Failed to update checklist item");
+      toast.error("Failed to add submission");
     } finally {
-      setSubtasksBusy(false);
+      setSubmissionsBusy(false);
+    }
+  };
+
+  const handleDeleteSubmission = async (submissionId: string) => {
+    if (!canManage || statusKey === "completed" || submissionsBusy) return;
+    setSubmissionsBusy(true);
+    try {
+      const updated = sanitizeSubmissions(
+        submissionsList.filter((item) => item.id !== submissionId),
+      );
+      await updateDoc(doc(db, "tasks", task.id), { submissions: updated });
+      task.submissions = updated;
+      onTaskUpdated?.();
+      toast.success("Submission removed");
+    } catch {
+      toast.error("Failed to remove submission");
+    } finally {
+      setSubmissionsBusy(false);
     }
   };
 
@@ -387,33 +501,44 @@ export default function TaskDetailDrawer({
       return;
     }
     if (!newSubtaskTitle.trim() || subtasksBusy) return;
+    const safeLink = newSubtaskLink.trim() ? sanitizeHttpUrl(newSubtaskLink) : null;
+    if (newSubtaskLink.trim() && !safeLink) {
+      toast.warning("Invalid URL — only http:// and https:// links are allowed.");
+      return;
+    }
     setSubtasksBusy(true);
     try {
       const addedTitle = newSubtaskTitle.trim();
-      const current = sanitizeSubtasks(task.subtasks);
-      const newSubtask = sanitizeSubtask({
+      const current = getTaskBriefItems(task);
+      const nextItem = sanitizeBriefItem({
         title: addedTitle,
         description: newSubtaskDesc,
-        link: newSubtaskLink,
-        completed: false,
+        link: safeLink ?? undefined,
       });
-      const updated = [...current, newSubtask];
-      await updateDoc(doc(db, "tasks", task.id), { subtasks: sanitizeSubtasks(updated) });
-      task.subtasks = updated;
+      const updatedBrief = sanitizeBriefItems([...current, nextItem]);
+      const mirrorSubtasks = sanitizeSubtasks(
+        updatedBrief.map((b) => ({ ...b, completed: false })),
+      );
+      await updateDoc(doc(db, "tasks", task.id), {
+        briefItems: updatedBrief,
+        subtasks: mirrorSubtasks,
+      });
+      task.briefItems = updatedBrief;
+      task.subtasks = mirrorSubtasks;
       setNewSubtaskTitle("");
       setNewSubtaskDesc("");
       setNewSubtaskLink("");
       onTaskUpdated?.();
-      toast.success("Checklist item added");
+      toast.success("Brief & Strategy item added");
 
       const assigner = getTaskAssignerLabel(task);
       const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
-        eventType: "subtask_added",
-        title: `Subtask Added: ${task.title || "Task"}`,
-        body: `${workerName || "Team Member"} added checklist item "${addedTitle}"${assigner ? ` · Assigned by ${assigner}` : ""}.`,
+        eventType: "brief_item_added",
+        title: `Brief & Strategy Updated: ${task.title || "Task"}`,
+        body: `${workerName || "Team Member"} added brief item "${addedTitle}"${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(task.id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
@@ -421,26 +546,28 @@ export default function TaskDetailDrawer({
         assignedByEmail: assignerEmail,
         taskId: task.id,
         projectId: task.projectId,
+        taskStage: statusKey,
+        workerNames: teamNamesForAlert,
       });
 
       const coWorkers = assigneeIds.filter((id) => id !== uid);
       if (coWorkers.length > 0) {
         void sendWebPushToWorkers(db, {
           recipientUids: coWorkers,
-          title: `Subtask Added: ${task.title || "Task"}`,
-          body: `${workerName || "Teammate"} added "${addedTitle}" to the checklist.`,
+          title: `Brief Updated: ${task.title || "Task"}`,
+          body: `${workerName || "Teammate"} added "${addedTitle}" to Brief & Strategy.`,
           tab: "tasks",
           taskId: task.id,
         });
       }
     } catch {
-      toast.error("Failed to add checklist item");
+      toast.error("Failed to add brief item");
     } finally {
       setSubtasksBusy(false);
     }
   };
 
-  const handleStartEditSubtask = (item: Subtask) => {
+  const handleStartEditSubtask = (item: BriefStrategyItem) => {
     if (!canManage) return;
     setEditingSubtaskId(item.id);
     setEditTitle(item.title);
@@ -450,29 +577,43 @@ export default function TaskDetailDrawer({
 
   const handleSaveEditSubtask = async () => {
     if (!canManage || !editingSubtaskId || !editTitle.trim() || subtasksBusy) return;
+    const safeLink = editLink.trim() ? sanitizeHttpUrl(editLink) : null;
+    if (editLink.trim() && !safeLink) {
+      toast.warning("Invalid URL — only http:// and https:// links are allowed.");
+      return;
+    }
     setSubtasksBusy(true);
     try {
-      const current = sanitizeSubtasks(task.subtasks);
-      const updated = current.map((item) =>
-        item.id === editingSubtaskId
-          ? sanitizeSubtask({
-              ...item,
-              title: editTitle,
-              description: editDesc,
-              link: editLink,
-            })
-          : item,
+      const current = getTaskBriefItems(task);
+      const updatedBrief = sanitizeBriefItems(
+        current.map((item) =>
+          item.id === editingSubtaskId
+            ? sanitizeBriefItem({
+                ...item,
+                title: editTitle,
+                description: editDesc,
+                link: safeLink ?? undefined,
+              })
+            : item,
+        ),
       );
-      await updateDoc(doc(db, "tasks", task.id), { subtasks: sanitizeSubtasks(updated) });
-      task.subtasks = updated;
+      const mirrorSubtasks = sanitizeSubtasks(
+        updatedBrief.map((b) => ({ ...b, completed: false })),
+      );
+      await updateDoc(doc(db, "tasks", task.id), {
+        briefItems: updatedBrief,
+        subtasks: mirrorSubtasks,
+      });
+      task.briefItems = updatedBrief;
+      task.subtasks = mirrorSubtasks;
       setEditingSubtaskId(null);
       setEditTitle("");
       setEditDesc("");
       setEditLink("");
       onTaskUpdated?.();
-      toast.success("Checklist item updated");
+      toast.success("Brief & Strategy item updated");
     } catch {
-      toast.error("Failed to update checklist item");
+      toast.error("Failed to update brief item");
     } finally {
       setSubtasksBusy(false);
     }
@@ -485,16 +626,25 @@ export default function TaskDetailDrawer({
     setEditLink("");
   };
 
-  const handleDeleteSubtask = async (subtaskId: string) => {
+  const handleDeleteSubtask = async (itemId: string) => {
     if (!canManage || subtasksBusy) return;
     setSubtasksBusy(true);
     try {
-      const updated = sanitizeSubtasks(subtasksList.filter((item) => item.id !== subtaskId));
-      await updateDoc(doc(db, "tasks", task.id), { subtasks: updated });
-      task.subtasks = updated;
+      const updatedBrief = sanitizeBriefItems(
+        briefItemsList.filter((item) => item.id !== itemId),
+      );
+      const mirrorSubtasks = sanitizeSubtasks(
+        updatedBrief.map((b) => ({ ...b, completed: false })),
+      );
+      await updateDoc(doc(db, "tasks", task.id), {
+        briefItems: updatedBrief,
+        subtasks: mirrorSubtasks,
+      });
+      task.briefItems = updatedBrief;
+      task.subtasks = mirrorSubtasks;
       onTaskUpdated?.();
     } catch {
-      toast.error("Failed to delete checklist item");
+      toast.error("Failed to delete brief item");
     } finally {
       setSubtasksBusy(false);
     }
@@ -543,6 +693,14 @@ export default function TaskDetailDrawer({
                 <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} aria-hidden />
                 {st.label}
               </span>
+
+              {(unresolvedSherifEdits.length > 0 ||
+                (statusKey === "edit" && Boolean(task.returnedBySherif))) && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white shadow-xs">
+                  Edits by Sherif
+                  {unresolvedSherifEdits.length > 0 ? ` (${unresolvedSherifEdits.length})` : ""}
+                </span>
+              )}
 
               <span
                 className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${pr.badge}`}
@@ -616,20 +774,15 @@ export default function TaskDetailDrawer({
                 </span>
               )}
 
-              {subtasksList.length > 0 && (
-                <span className="inline-flex items-center gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-zinc-600 tabular-nums dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                  <span>
-                    {completedSubtasksCount}/{subtasksList.length} subtasks
-                  </span>
-                  <span className="h-1.5 w-10 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
-                    <span
-                      className={`block h-full rounded-full transition-all duration-300 ${
-                        subtasksPercent === 100 ? "bg-emerald-500" : "bg-red-500"
-                      }`}
-                      style={{ width: `${subtasksPercent}%` }}
-                    />
-                  </span>
-                  <span>{subtasksPercent}%</span>
+              {briefItemsList.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-zinc-600 tabular-nums dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  <span>📋 {briefItemsList.length} Brief</span>
+                </span>
+              )}
+
+              {submissionsList.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-violet-200/80 bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 tabular-nums dark:border-violet-800 dark:bg-violet-950/60 dark:text-violet-300">
+                  <span>📎 {submissionsList.length} File{submissionsList.length === 1 ? "" : "s"}</span>
                 </span>
               )}
             </div>
@@ -637,6 +790,34 @@ export default function TaskDetailDrawer({
 
           {/* Right Header Controls */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {task.projectId && onOpenProjectVault && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenProjectVault(task.projectId!);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200/90 bg-sky-50/80 px-2.5 py-1.5 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-950/80 cursor-pointer"
+                title="Open Project Client Data Vault"
+              >
+                <svg
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  strokeWidth={1.75}
+                  aria-hidden
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+                  />
+                </svg>
+                <span className="hidden sm:inline">Client Data</span>
+              </button>
+            )}
+
             {task.projectId && onOpenProjectChat && (
               <button
                 type="button"
@@ -774,45 +955,121 @@ export default function TaskDetailDrawer({
           </div>
         </div>
 
-        {/* Accessible Tabs (modern-web-guidance: tabs) */}
+        {/* Pinned Urgent Edits by Sherif Strip (always visible above tabs when open) */}
+        {(unresolvedSherifEdits.length > 0 ||
+          (statusKey === "edit" && Boolean(task.returnedBySherif))) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200/90 bg-red-50/90 px-6 py-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/45">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white">
+                !
+              </span>
+              <p className="truncate font-semibold text-red-900 dark:text-red-200">
+                Edits by Sherif
+                {unresolvedSherifEdits.length > 0
+                  ? ` · ${unresolvedSherifEdits.length} open item${unresolvedSherifEdits.length === 1 ? "" : "s"}`
+                  : " · Revisions requested"}
+              </p>
+            </div>
+            {activeTab !== "deliverables" && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("deliverables")}
+                className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 cursor-pointer"
+              >
+                Review Edits &amp; Upload V2 →
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Accessible 3-Tab Switcher (Overview & Brief | Submissions & Edits | Chat) */}
         <div
           role="tablist"
           aria-label="Task drawer sections"
           onKeyDown={(e) => {
-            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            const order: ("overview" | "deliverables" | "chat")[] = [
+              "overview",
+              "deliverables",
+              "chat",
+            ];
+            const refs = {
+              overview: overviewTabRef,
+              deliverables: deliverablesTabRef,
+              chat: chatTabRef,
+            };
+            const idx = order.indexOf(activeTab);
+            if (e.key === "ArrowRight") {
               e.preventDefault();
-              const next = activeTab === "details" ? "chat" : "details";
+              const next = order[(idx + 1) % order.length];
               setActiveTab(next);
-              (next === "details" ? detailsTabRef : chatTabRef).current?.focus();
+              refs[next].current?.focus();
+            } else if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              const next = order[(idx - 1 + order.length) % order.length];
+              setActiveTab(next);
+              refs[next].current?.focus();
             } else if (e.key === "Home") {
               e.preventDefault();
-              setActiveTab("details");
-              detailsTabRef.current?.focus();
+              setActiveTab("overview");
+              overviewTabRef.current?.focus();
             } else if (e.key === "End") {
               e.preventDefault();
               setActiveTab("chat");
               chatTabRef.current?.focus();
             }
           }}
-          className="flex items-center gap-4 border-b border-zinc-200/80 bg-white px-6 dark:border-zinc-800 dark:bg-zinc-950"
+          className="flex items-center gap-4 overflow-x-auto border-b border-zinc-200/80 bg-white px-6 [scrollbar-width:none] dark:border-zinc-800 dark:bg-zinc-950"
         >
           <button
-            ref={detailsTabRef}
-            id="task-drawer-tab-details"
+            ref={overviewTabRef}
+            id="task-drawer-tab-overview"
             type="button"
             role="tab"
-            aria-selected={activeTab === "details"}
-            aria-controls="task-drawer-panel-details"
-            tabIndex={activeTab === "details" ? 0 : -1}
-            onClick={() => setActiveTab("details")}
-            className={`mft-tab-btn py-3 text-xs font-semibold cursor-pointer ${
-              activeTab === "details"
+            aria-selected={activeTab === "overview"}
+            aria-controls="task-drawer-panel-overview"
+            tabIndex={activeTab === "overview" ? 0 : -1}
+            onClick={() => setActiveTab("overview")}
+            className={`mft-tab-btn inline-flex shrink-0 items-center gap-1.5 py-3 text-xs font-semibold cursor-pointer ${
+              activeTab === "overview"
                 ? "text-zinc-900 dark:text-white"
                 : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
             }`}
           >
-            Directive Details
+            <span>Overview &amp; Brief</span>
+            {briefItemsList.length > 0 && (
+              <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-600 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
+                {briefItemsList.length}
+              </span>
+            )}
           </button>
+
+          <button
+            ref={deliverablesTabRef}
+            id="task-drawer-tab-deliverables"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "deliverables"}
+            aria-controls="task-drawer-panel-deliverables"
+            tabIndex={activeTab === "deliverables" ? 0 : -1}
+            onClick={() => setActiveTab("deliverables")}
+            className={`mft-tab-btn inline-flex shrink-0 items-center gap-1.5 py-3 text-xs font-semibold cursor-pointer ${
+              activeTab === "deliverables"
+                ? "text-zinc-900 dark:text-white"
+                : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
+            }`}
+          >
+            <span>Submissions &amp; Edits</span>
+            {unresolvedEditsCount > 0 ? (
+              <span className="rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                {unresolvedEditsCount}
+              </span>
+            ) : submissionsList.length > 0 ? (
+              <span className="rounded-full bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 tabular-nums dark:bg-violet-950/70 dark:text-violet-300">
+                {submissionsList.length}
+              </span>
+            ) : null}
+          </button>
+
           <button
             ref={chatTabRef}
             id="task-drawer-tab-chat"
@@ -822,13 +1079,13 @@ export default function TaskDetailDrawer({
             aria-controls="task-drawer-panel-chat"
             tabIndex={activeTab === "chat" ? 0 : -1}
             onClick={() => setActiveTab("chat")}
-            className={`mft-tab-btn inline-flex items-center gap-1.5 py-3 text-xs font-semibold cursor-pointer ${
+            className={`mft-tab-btn inline-flex shrink-0 items-center gap-1.5 py-3 text-xs font-semibold cursor-pointer ${
               activeTab === "chat"
                 ? "text-zinc-900 dark:text-white"
                 : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
             }`}
           >
-            <span>Task Discussion</span>
+            <span>Chat</span>
             {unreadChatCount > 0 ? (
               <span className="rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white tabular-nums">
                 {unreadChatCount}
@@ -843,15 +1100,15 @@ export default function TaskDetailDrawer({
 
         {/* Scrollable Body */}
         <div className="flex-1 space-y-5 overflow-y-auto p-6">
-          {activeTab === "details" ? (
+          {activeTab === "overview" ? (
             <div
-              id="task-drawer-panel-details"
+              id="task-drawer-panel-overview"
               role="tabpanel"
-              aria-labelledby="task-drawer-tab-details"
+              aria-labelledby="task-drawer-tab-overview"
               className="space-y-5"
             >
-              {/* Revision Alert */}
-              {statusKey === "in-progress" && task.rejectionReason && (
+              {/* Legacy Revision Alert (only when not already covered by Edits banner) */}
+              {!showEditsBanner && (statusKey === "in-progress" || statusKey === "edit") && task.rejectionReason && (
                 <div className="rounded-2xl border border-amber-200/90 bg-amber-50/80 p-4 dark:border-amber-900/60 dark:bg-amber-950/35">
                   <div className="flex items-start gap-3">
                     <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300">
@@ -872,7 +1129,7 @@ export default function TaskDetailDrawer({
                     </span>
                     <div className="min-w-0 flex-1">
                       <h4 className="text-xs font-bold uppercase tracking-wide text-amber-900 dark:text-amber-200">
-                        Revision Requested by Admin
+                        Revision Requested
                       </h4>
                       <p
                         dir="auto"
@@ -881,7 +1138,7 @@ export default function TaskDetailDrawer({
                         {task.rejectionReason}
                       </p>
                       <p className="mt-1.5 text-[11px] text-amber-700/80 dark:text-amber-400">
-                        Update deliverables and re-submit for review once resolved.
+                        Update deliverables in Submissions &amp; Edits and submit back to AM Edit once resolved.
                       </p>
                     </div>
                   </div>
@@ -900,12 +1157,16 @@ export default function TaskDetailDrawer({
                       : statusKey === "assigned"
                         ? isUnassigned
                           ? "This directive is currently unassigned."
-                          : "Ready to start. Click Start Task to begin tracking progress."
+                          : "Assigned by your Account Manager. Click Start Task to begin working."
                         : statusKey === "in-progress"
-                          ? "Actively in progress. Submit for review when deliverables are ready."
-                          : statusKey === "pending-approval"
-                            ? "Submitted for admin review. Need more edits? Use Undo Submission."
-                            : "Approved and completed."}
+                          ? "Add your deliverables in Task Submissions below, then submit to AM Edit."
+                          : statusKey === "edit"
+                            ? hasSherifFeedback
+                              ? "Returned by Sherif with requested edits. Upload updated files and submit back to AM."
+                              : "In AM Edit stage. Account Manager is reviewing before forwarding to Sherif."
+                            : statusKey === "pending-approval"
+                              ? "Forwarded to Sherif for final review & approval. Only Sherif can mark it Completed."
+                              : "Approved & Completed by Sherif."}
                   </p>
                 </div>
 
@@ -989,16 +1250,35 @@ export default function TaskDetailDrawer({
                             d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
                           />
                         </svg>
-                        <span>Submit for Review</span>
+                        <span>Submit to AM Edit</span>
                       </button>
                     )}
 
-                    {statusKey === "pending-approval" && (
+                    {statusKey === "edit" && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/60 dark:text-violet-300">
-                          <span className="h-2 w-2 rounded-full bg-violet-500 animate-pulse" />
-                          In Review
-                        </span>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={async () => {
+                            setActionBusy(true);
+                            try {
+                              await onSubmitApproval(task.id);
+                            } finally {
+                              setActionBusy(false);
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-xs transition-all active:scale-[0.98] disabled:opacity-60 cursor-pointer ${
+                            hasSherifFeedback
+                              ? "bg-red-600 hover:bg-red-700"
+                              : "bg-violet-600 hover:bg-violet-700"
+                          }`}
+                        >
+                          <span>
+                            {hasSherifFeedback
+                              ? "Submit Updated Edits to AM"
+                              : "Notify AM Ready"}
+                          </span>
+                        </button>
                         {onUndoSubmission && (
                           <button
                             type="button"
@@ -1011,27 +1291,20 @@ export default function TaskDetailDrawer({
                                 setActionBusy(false);
                               }
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-800 shadow-xs transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 cursor-pointer"
-                            title="Undo submission and return task to In Progress"
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 py-2 text-xs font-semibold text-zinc-800 shadow-xs transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 cursor-pointer"
+                            title="Return task to In Progress"
                           >
-                            <svg
-                              className="h-3.5 w-3.5"
-                              fill="none"
-                              viewBox="0 0 24 24"
-                              stroke="currentColor"
-                              strokeWidth={1.75}
-                              aria-hidden
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                d="M9 15L3 9m0 0l6-6M3 9h12a6 6 0 010 12h-3"
-                              />
-                            </svg>
-                            <span>Undo Submission</span>
+                            <span>Back to In Progress</span>
                           </button>
                         )}
                       </div>
+                    )}
+
+                    {statusKey === "pending-approval" && (
+                      <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-1.5 text-xs font-semibold text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300">
+                        <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+                        <span>Under Review by Sherif</span>
+                      </span>
                     )}
 
                     {statusKey === "completed" && (
@@ -1050,7 +1323,7 @@ export default function TaskDetailDrawer({
                             d="M4.5 12.75l6 6 9-13.5"
                           />
                         </svg>
-                        <span>Approved &amp; Done</span>
+                        <span>Approved &amp; Completed by Sherif</span>
                       </span>
                     )}
                   </div>
@@ -1164,7 +1437,7 @@ export default function TaskDetailDrawer({
                 </div>
               </div>
 
-              {/* Subtasks / Checklist Section */}
+              {/* Brief & Strategy Section */}
               <section className="space-y-3.5 rounded-2xl border border-zinc-200/85 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1179,34 +1452,24 @@ export default function TaskDetailDrawer({
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                        d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"
                       />
                     </svg>
                     <h3 className="text-xs font-bold tracking-tight text-zinc-900 dark:text-white">
-                      Checklist &amp; Subtasks
+                      Brief &amp; Strategy
                     </h3>
                   </div>
-                  {subtasksList.length > 0 && (
+                  {briefItemsList.length > 0 && (
                     <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-700 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
-                      {completedSubtasksCount}/{subtasksList.length} · {subtasksPercent}%
+                      {briefItemsList.length} item{briefItemsList.length === 1 ? "" : "s"}
                     </span>
                   )}
                 </div>
 
-                {subtasksList.length > 0 && (
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                    <div
-                      style={{ width: `${subtasksPercent}%` }}
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        subtasksPercent === 100 ? "bg-emerald-500" : "bg-red-500"
-                      }`}
-                    />
-                  </div>
-                )}
-
                 <div className="space-y-2">
-                  {subtasksList.map((item) => {
+                  {briefItemsList.map((item) => {
                     const isEditing = editingSubtaskId === item.id;
+                    const safeHref = formatExternalUrl(item.link);
                     if (isEditing) {
                       return (
                         <div
@@ -1218,7 +1481,7 @@ export default function TaskDetailDrawer({
                             dir="auto"
                             value={editTitle}
                             onChange={(e) => setEditTitle(e.target.value)}
-                            placeholder="Subtask title (required)"
+                            placeholder="Brief / Strategy title (required)"
                             className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
                             autoFocus
                           />
@@ -1227,14 +1490,14 @@ export default function TaskDetailDrawer({
                             dir="auto"
                             value={editDesc}
                             onChange={(e) => setEditDesc(e.target.value)}
-                            placeholder="Description or notes (optional)"
+                            placeholder="Brief details or strategy notes (optional)"
                             className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
                           />
                           <input
                             type="text"
                             value={editLink}
                             onChange={(e) => setEditLink(e.target.value)}
-                            placeholder="Link URL (e.g. figma.com/... or PR link, optional)"
+                            placeholder="Reference link URL (https://..., optional)"
                             className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-sky-600 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-sky-400"
                           />
                           <div className="flex justify-end gap-1.5 pt-1">
@@ -1261,82 +1524,55 @@ export default function TaskDetailDrawer({
                     return (
                       <div
                         key={item.id}
-                        className={`group rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 transition-colors dark:border-zinc-800 dark:bg-zinc-950/60 ${
-                          item.completed
-                            ? "opacity-75"
-                            : "hover:border-zinc-300 dark:hover:border-zinc-700"
-                        }`}
+                        className="group rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 transition-colors hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950/60 dark:hover:border-zinc-700"
                       >
                         <div className="flex items-start justify-between gap-2.5">
-                          <label
-                            className={`flex min-w-0 flex-1 items-start gap-2.5 select-none ${
-                              canManage ? "cursor-pointer" : "cursor-default"
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={item.completed}
-                              disabled={!canManage}
-                              onChange={() => void handleToggleSubtask(item.id)}
-                              className={`mt-0.5 h-4 w-4 shrink-0 rounded accent-emerald-600 ${
-                                canManage ? "cursor-pointer" : "cursor-not-allowed opacity-60"
-                              }`}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <span
+                          <div className="min-w-0 flex-1">
+                            <span
+                              dir="auto"
+                              className="block break-words text-xs font-semibold leading-snug text-zinc-800 dark:text-zinc-100"
+                            >
+                              {item.title}
+                            </span>
+                            {item.description && (
+                              <div
                                 dir="auto"
-                                className={`block break-words text-xs font-medium leading-snug ${
-                                  item.completed
-                                    ? "line-through text-zinc-400 dark:text-zinc-500"
-                                    : "text-zinc-800 dark:text-zinc-100"
-                                }`}
+                                className="mt-0.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400"
                               >
-                                {item.title}
-                              </span>
-                              {item.description && (
-                                <div
-                                  dir="auto"
-                                  className={`mt-0.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed ${
-                                    item.completed
-                                      ? "line-through text-zinc-400 dark:text-zinc-500"
-                                      : "text-zinc-500 dark:text-zinc-400"
-                                  }`}
+                                <LinkifiedText text={item.description} />
+                              </div>
+                            )}
+                            {safeHref && (
+                              <div className="mt-1.5">
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300"
+                                  title={safeHref}
                                 >
-                                  <LinkifiedText text={item.description} />
-                                </div>
-                              )}
-                              {item.link && (
-                                <div className="mt-1.5">
-                                  <a
-                                    href={formatExternalUrl(item.link)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300"
-                                    title={item.link}
+                                  <svg
+                                    className="h-3 w-3 shrink-0"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                    stroke="currentColor"
+                                    strokeWidth={1.75}
+                                    aria-hidden
                                   >
-                                    <svg
-                                      className="h-3 w-3 shrink-0"
-                                      fill="none"
-                                      viewBox="0 0 24 24"
-                                      stroke="currentColor"
-                                      strokeWidth={1.75}
-                                      aria-hidden
-                                    >
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"
-                                      />
-                                    </svg>
-                                    <span className="truncate">
-                                      {item.link.replace(/^https?:\/\//i, "")}
-                                    </span>
-                                  </a>
-                                </div>
-                              )}
-                            </div>
-                          </label>
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"
+                                    />
+                                  </svg>
+                                  <span className="truncate">
+                                    {safeHref.replace(/^https?:\/\//i, "")}
+                                  </span>
+                                </a>
+                              </div>
+                            )}
+                          </div>
 
                           {canManage && (
                             <div className="flex shrink-0 items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
@@ -1344,7 +1580,7 @@ export default function TaskDetailDrawer({
                                 type="button"
                                 onClick={() => handleStartEditSubtask(item)}
                                 className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-zinc-200/80 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
-                                title="Edit subtask"
+                                title="Edit brief item"
                               >
                                 <svg
                                   className="h-3.5 w-3.5"
@@ -1365,7 +1601,7 @@ export default function TaskDetailDrawer({
                                 type="button"
                                 onClick={() => void handleDeleteSubtask(item.id)}
                                 className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 cursor-pointer"
-                                title="Delete subtask"
+                                title="Delete brief item"
                               >
                                 <svg
                                   className="h-3.5 w-3.5"
@@ -1389,9 +1625,11 @@ export default function TaskDetailDrawer({
                     );
                   })}
 
-                  {subtasksList.length === 0 && (
+                  {briefItemsList.length === 0 && (
                     <p className="py-1 text-xs text-zinc-400 dark:text-zinc-500">
-                      {canManage ? "No checklist items yet. Add one below." : "No checklist items."}
+                      {canManage
+                        ? "No Brief & Strategy items yet. Add one below."
+                        : "No Brief & Strategy items."}
                     </p>
                   )}
                 </div>
@@ -1405,7 +1643,7 @@ export default function TaskDetailDrawer({
                       dir="auto"
                       value={newSubtaskTitle}
                       onChange={(e) => setNewSubtaskTitle(e.target.value)}
-                      placeholder="+ Subtask title (required)…"
+                      placeholder="+ Brief / Strategy title (required)…"
                       className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
                     />
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1414,14 +1652,14 @@ export default function TaskDetailDrawer({
                         dir="auto"
                         value={newSubtaskDesc}
                         onChange={(e) => setNewSubtaskDesc(e.target.value)}
-                        placeholder="Notes or criteria (optional)…"
+                        placeholder="Strategy notes / brief details (optional)…"
                         className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
                       />
                       <input
                         type="text"
                         value={newSubtaskLink}
                         onChange={(e) => setNewSubtaskLink(e.target.value)}
-                        placeholder="Link URL (figma, PR, doc, optional)…"
+                        placeholder="Reference link URL (https://..., optional)…"
                         className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
                       />
                     </div>
@@ -1445,7 +1683,7 @@ export default function TaskDetailDrawer({
                             d="M12 4.5v15m7.5-7.5h-15"
                           />
                         </svg>
-                        <span>Add Subtask</span>
+                        <span>Add Brief Item</span>
                       </button>
                     </div>
                   </form>
@@ -1614,6 +1852,342 @@ export default function TaskDetailDrawer({
                 )}
               </section>
             </div>
+          ) : activeTab === "deliverables" ? (
+            <div
+              id="task-drawer-panel-deliverables"
+              role="tabpanel"
+              aria-labelledby="task-drawer-tab-deliverables"
+              className="space-y-5"
+            >
+              {/* Full Edits by Sherif / AM Edits Interactive Checklist */}
+              {showEditsBanner && (
+                <section
+                  className={`rounded-2xl border p-4 space-y-3 ${
+                    hasSherifFeedback
+                      ? "border-red-300/90 bg-red-50/85 dark:border-red-900/70 dark:bg-red-950/40"
+                      : "border-violet-200/90 bg-violet-50/80 dark:border-violet-900/60 dark:bg-violet-950/35"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-xs font-bold text-white ${
+                          hasSherifFeedback ? "bg-red-600" : "bg-violet-600"
+                        }`}
+                      >
+                        !
+                      </span>
+                      <div>
+                        <h4
+                          className={`text-xs font-bold uppercase tracking-wide ${
+                            hasSherifFeedback
+                              ? "text-red-900 dark:text-red-200"
+                              : "text-violet-900 dark:text-violet-200"
+                          }`}
+                        >
+                          {hasSherifFeedback ? "Edits by Sherif" : "AM Edits & Feedback"}
+                        </h4>
+                        <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                          Address each requested file edit, upload updated V2 links below, and submit back to AM.
+                        </p>
+                      </div>
+                    </div>
+                    {allEdits.length > 0 && (
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                          unresolvedEditsCount > 0
+                            ? "bg-red-600 text-white"
+                            : "bg-emerald-600 text-white"
+                        }`}
+                      >
+                        {unresolvedEditsCount > 0
+                          ? `${unresolvedEditsCount} open`
+                          : "All edits done"}
+                      </span>
+                    )}
+                  </div>
+
+                  {allEdits.length > 0 ? (
+                    <div className="space-y-2">
+                      {allEdits.map((ed) => {
+                        const fromSherif = isSherifEdit(ed);
+                        const safeFileHref = sanitizeHttpUrl(ed.fileLink);
+                        return (
+                          <div
+                            key={ed.id}
+                            className={`rounded-xl border p-3 transition-colors ${
+                              ed.resolved
+                                ? "border-emerald-200/80 bg-white/75 opacity-80 dark:border-emerald-900/50 dark:bg-zinc-900/60"
+                                : fromSherif
+                                  ? "border-red-200/90 bg-white dark:border-red-900/60 dark:bg-zinc-900"
+                                  : "border-violet-200/80 bg-white dark:border-violet-900/50 dark:bg-zinc-900"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                      fromSherif
+                                        ? "bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300"
+                                        : "bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300"
+                                    }`}
+                                  >
+                                    {fromSherif
+                                      ? "Edits by Sherif"
+                                      : `Edit by ${ed.byName || "Account Manager"}`}
+                                  </span>
+
+                                  {(ed.fileName || safeFileHref) &&
+                                    (safeFileHref ? (
+                                      <a
+                                        href={safeFileHref}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300"
+                                      >
+                                        <span>📄 File:</span>
+                                        <span className="truncate">
+                                          {ed.fileName || safeFileHref.replace(/^https?:\/\//i, "")}
+                                        </span>
+                                      </a>
+                                    ) : (
+                                      <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                                        <span>📄 File:</span>
+                                        <span className="truncate">{ed.fileName}</span>
+                                      </span>
+                                    ))}
+
+                                  {ed.createdAt && (
+                                    <span className="text-[10px] text-zinc-400 tabular-nums">
+                                      {formatCairoTimestamp(ed.createdAt)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div
+                                  dir="auto"
+                                  className={`whitespace-pre-wrap text-xs leading-relaxed ${
+                                    ed.resolved
+                                      ? "line-through text-zinc-400 dark:text-zinc-500"
+                                      : "text-zinc-800 dark:text-zinc-100"
+                                  }`}
+                                >
+                                  <LinkifiedText text={ed.notes} />
+                                </div>
+                              </div>
+
+                              {canManage && statusKey !== "completed" && (
+                                <label className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-[10px] font-semibold text-zinc-700 cursor-pointer hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(ed.resolved)}
+                                    disabled={editsBusy}
+                                    onChange={() => void handleToggleEditResolved(ed.id)}
+                                    className="h-3.5 w-3.5 rounded accent-emerald-600 cursor-pointer"
+                                  />
+                                  <span>{ed.resolved ? "Done" : "Mark Edit Done"}</span>
+                                </label>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    task.rejectionReason && (
+                      <p
+                        dir="auto"
+                        className="rounded-xl border border-red-200/80 bg-white px-3 py-2 text-xs leading-relaxed text-red-800 dark:border-red-900/60 dark:bg-zinc-900 dark:text-red-300"
+                      >
+                        {task.rejectionReason}
+                      </p>
+                    )
+                  )}
+                </section>
+              )}
+
+              {/* Task Submissions Section (Deliverables & V1/V2 Links) */}
+              <section className="space-y-3.5 rounded-2xl border border-violet-200/85 bg-white p-4 dark:border-violet-900/50 dark:bg-zinc-900">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-violet-100 text-xs text-violet-700 dark:bg-violet-950/70 dark:text-violet-300">
+                      📎
+                    </span>
+                    <div>
+                      <h3 className="text-xs font-bold tracking-tight text-zinc-900 dark:text-white">
+                        Task Submissions
+                      </h3>
+                      <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                        Deliverables, Drive/Figma links, and updated revisions (V1, V2…)
+                      </p>
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 tabular-nums dark:bg-violet-950/60 dark:text-violet-300">
+                    {submissionsList.length} file{submissionsList.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {submissionsList.map((sub) => {
+                    const safeHref = formatExternalUrl(sub.link);
+                    const fileEdits = getTaskEditsForSubmission(task, sub);
+                    const unresolvedFileEdits = fileEdits.filter((e) => !e.resolved);
+                    const hasSherifFileEdit = unresolvedFileEdits.some((e) => isSherifEdit(e));
+
+                    return (
+                      <div
+                        key={sub.id}
+                        className={`group rounded-xl border p-3 transition-colors ${
+                          hasSherifFileEdit
+                            ? "border-red-300/90 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20"
+                            : "border-zinc-200/80 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-950/60"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                dir="auto"
+                                className="text-xs font-semibold text-zinc-900 dark:text-zinc-100"
+                              >
+                                {sub.title}
+                              </span>
+                              {unresolvedFileEdits.length > 0 && (
+                                <span
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                    hasSherifFileEdit
+                                      ? "bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300"
+                                      : "bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300"
+                                  }`}
+                                >
+                                  {unresolvedFileEdits.length}{" "}
+                                  {hasSherifFileEdit
+                                    ? unresolvedFileEdits.length === 1
+                                      ? "Edit by Sherif"
+                                      : "Edits by Sherif"
+                                    : unresolvedFileEdits.length === 1
+                                      ? "Edit"
+                                      : "Edits"}
+                                </span>
+                              )}
+                            </div>
+
+                            {sub.description && (
+                              <div
+                                dir="auto"
+                                className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400"
+                              >
+                                <LinkifiedText text={sub.description} />
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              {safeHref && (
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex max-w-full items-center gap-1.5 truncate rounded-lg border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300"
+                                  title={safeHref}
+                                >
+                                  <span className="truncate">
+                                    🔗 {safeHref.replace(/^https?:\/\//i, "")}
+                                  </span>
+                                </a>
+                              )}
+                              {(sub.submittedByName || sub.submittedAt) && (
+                                <span className="text-[10px] text-zinc-400">
+                                  {sub.submittedByName ? `By ${sub.submittedByName}` : ""}
+                                  {sub.submittedByName && sub.submittedAt ? " · " : ""}
+                                  {sub.submittedAt ? formatCairoTimestamp(sub.submittedAt) : ""}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {canManage && statusKey !== "completed" && (
+                            <button
+                              type="button"
+                              disabled={submissionsBusy}
+                              onClick={() => void handleDeleteSubmission(sub.id)}
+                              className="shrink-0 rounded-lg p-1 text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 cursor-pointer"
+                              title="Remove submission"
+                              aria-label="Remove submission"
+                            >
+                              <svg
+                                className="h-3.5 w-3.5"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                strokeWidth={1.75}
+                                aria-hidden
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  d="M6 18L18 6M6 6l12 12"
+                                />
+                              </svg>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {submissionsList.length === 0 && (
+                    <p className="py-1 text-xs text-zinc-400 dark:text-zinc-500">
+                      {canManage
+                        ? "No deliverables submitted yet. Add your finished work link(s) below."
+                        : "No deliverables submitted yet."}
+                    </p>
+                  )}
+                </div>
+
+                {canManage && statusKey !== "completed" && (
+                  <form
+                    onSubmit={handleAddSubmission}
+                    className="space-y-2 rounded-xl border border-violet-200/70 bg-violet-50/40 p-3 dark:border-violet-900/50 dark:bg-zinc-950/60"
+                  >
+                    <input
+                      dir="auto"
+                      value={newSubTitle}
+                      onChange={(e) => setNewSubTitle(e.target.value)}
+                      placeholder="+ Deliverable / File title (e.g. Reel V2 Final, Landing Page Figma)…"
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-violet-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+                    />
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={newSubLink}
+                        onChange={(e) => setNewSubLink(e.target.value)}
+                        placeholder="File link URL (https://drive.google.com/…, optional)…"
+                        className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-violet-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                      />
+                      <input
+                        type="text"
+                        dir="auto"
+                        value={newSubDesc}
+                        onChange={(e) => setNewSubDesc(e.target.value)}
+                        placeholder="Notes / changes made (optional)…"
+                        className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-violet-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={!newSubTitle.trim() || submissionsBusy}
+                        className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-violet-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <span>+ Add Submission</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </section>
+            </div>
           ) : (
             <div
               id="task-drawer-panel-chat"
@@ -1638,7 +2212,7 @@ export default function TaskDetailDrawer({
         <footer className="flex items-center justify-between border-t border-zinc-200/85 bg-zinc-50/75 px-6 py-3.5 dark:border-zinc-800 dark:bg-zinc-900/70">
           <button
             type="button"
-            onClick={() => setActiveTab(activeTab === "details" ? "chat" : "details")}
+            onClick={() => setActiveTab(activeTab === "chat" ? "overview" : "chat")}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white cursor-pointer"
           >
             <svg
@@ -1655,7 +2229,7 @@ export default function TaskDetailDrawer({
                 d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z"
               />
             </svg>
-            <span>{activeTab === "details" ? "Open Discussion" : "Back to Details"}</span>
+            <span>{activeTab === "chat" ? "Back to Overview" : "Open Chat"}</span>
           </button>
 
           <div className="flex items-center gap-2">

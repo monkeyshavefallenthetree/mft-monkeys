@@ -21,6 +21,7 @@ export type TaskStatusFilter =
   | "all"
   | "assigned"
   | "in-progress"
+  | "edit"
   | "pending-approval"
   | "completed";
 export type TaskPriorityFilter = "all" | "urgent" | "high" | "medium" | "low";
@@ -218,13 +219,15 @@ export function extractTaskAssigneeIds(task: TaskRow | null | undefined): string
   return [];
 }
 
-/** Normalizes task status into one of the four canonical workflow states. */
+/** Normalizes task status into one of the five canonical workflow stages. */
 export function normalizeTaskStatus(
   status?: string | null,
-): "assigned" | "in-progress" | "pending-approval" | "completed" {
+): "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" {
   switch ((status || "").toLowerCase()) {
     case "in-progress":
       return "in-progress";
+    case "edit":
+      return "edit";
     case "pending-approval":
       return "pending-approval";
     case "completed":
@@ -769,7 +772,10 @@ const PRIORITY_WEIGHT: Record<string, number> = {
 function taskLastActivityMs(task: TaskRow): number {
   const candidates = [
     task.updatedAt,
+    task.sentToSherifReviewAt,
     task.submittedForApprovalAt,
+    task.submittedForEditAt,
+    task.finishedAt,
     task.startedAt,
     task.createdAt,
   ];
@@ -998,6 +1004,7 @@ export function computeFilterCounts(
   createdMe: number;
   todo: number;
   inProgress: number;
+  amEdit: number;
   inReview: number;
   completed: number;
   overdue: number;
@@ -1015,6 +1022,7 @@ export function computeFilterCounts(
   let createdMe = 0;
   let todo = 0;
   let inProgress = 0;
+  let amEdit = 0;
   let inReview = 0;
   let completed = 0;
   let overdue = 0;
@@ -1033,6 +1041,7 @@ export function computeFilterCounts(
     const st = normalizeTaskStatus(t.status);
     if (st === "assigned") todo++;
     else if (st === "in-progress") inProgress++;
+    else if (st === "edit") amEdit++;
     else if (st === "pending-approval") inReview++;
     else if (st === "completed") completed++;
 
@@ -1058,6 +1067,7 @@ export function computeFilterCounts(
     createdMe,
     todo,
     inProgress,
+    amEdit,
     inReview,
     completed,
     overdue,
@@ -1130,4 +1140,24 @@ export function saveTaskWorkspacePrefs(prefs: TaskWorkspacePrefs): void {
   } catch {
     /* ignore storage quota / private mode errors */
   }
+}
+
+/**
+ * Purely partitions a list of tasks into active work vs. completed archive
+ * without modifying input ordering or mutating existing filter/group helpers.
+ */
+export function partitionActiveAndArchivedTasks(tasks: readonly TaskRow[]): {
+  active: TaskRow[];
+  archived: TaskRow[];
+} {
+  const active: TaskRow[] = [];
+  const archived: TaskRow[] = [];
+  for (const t of tasks) {
+    if (normalizeTaskStatus(t.status) === "completed") {
+      archived.push(t);
+    } else {
+      active.push(t);
+    }
+  }
+  return { active, archived };
 }

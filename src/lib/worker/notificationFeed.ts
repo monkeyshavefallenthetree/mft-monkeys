@@ -40,6 +40,12 @@ export interface WorkerNotificationItem {
   sender?: string;
   assignedByName?: string | null;
   assignedByRole?: string | null;
+  taskStage?: "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" | null;
+  workerNames?: string[] | null;
+  finishedAtIso?: string | null;
+  editsCount?: number | null;
+  editsPreview?: string | null;
+  returnedBySherif?: boolean;
   isRead: boolean;
   timestampMs: number;
   cairoDate: string;
@@ -67,7 +73,40 @@ function normalizePersonLabel(raw: unknown): string | null {
   if (trimmed.includes("@")) {
     return formatEmailDisplayName(trimmed);
   }
+  const low = trimmed.toLowerCase();
+  if (low === "super admin" || low === "mft admin" || low === "sherif") {
+    return "Sherif";
+  }
   return trimmed;
+}
+
+const VALID_TASK_STAGES = new Set(["assigned", "in-progress", "edit", "pending-approval", "completed"]);
+
+function resolveAlertTaskStage(
+  a: AlertRow,
+  isTaskAlert: boolean,
+): "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" | null {
+  if (!isTaskAlert) return null;
+  const raw = typeof a.taskStage === "string" ? a.taskStage.trim().toLowerCase() : "";
+  if (VALID_TASK_STAGES.has(raw)) {
+    return raw as "assigned" | "in-progress" | "edit" | "pending-approval" | "completed";
+  }
+  if (a.returnedBySherif === true) return "edit";
+  const t = String(a.type || "").toLowerCase();
+  const title = String(a.title || "").toLowerCase();
+  if (t === "task_approved" || title.includes("approved") || title.includes("completed")) {
+    return "completed";
+  }
+  if (title.includes("review by sherif") || title.includes("submitted for review")) {
+    return "pending-approval";
+  }
+  if (t === "task_rejected" || title.includes("edits by sherif") || title.includes("edit") || title.includes("revision")) {
+    return "edit";
+  }
+  if (title.includes("started") || title.includes("in progress")) {
+    return "in-progress";
+  }
+  return "assigned";
 }
 
 /**
@@ -236,6 +275,23 @@ export function buildWorkerNotificationFeed(params: {
       typeof a.assignedByRole === "string" && a.assignedByRole.trim()
         ? a.assignedByRole.trim()
         : null;
+    const taskStage = resolveAlertTaskStage(a, isTaskAlert);
+    const workerNames = Array.isArray(a.workerNames)
+      ? a.workerNames.map((w) => String(w || "").trim()).filter(Boolean)
+      : null;
+    const finishedAtIso =
+      typeof a.finishedAtIso === "string" && a.finishedAtIso.trim()
+        ? a.finishedAtIso.trim()
+        : null;
+    const editsCount =
+      typeof a.editsCount === "number" && Number.isFinite(a.editsCount) && a.editsCount > 0
+        ? a.editsCount
+        : null;
+    const editsPreview =
+      typeof a.editsPreview === "string" && a.editsPreview.trim()
+        ? a.editsPreview.trim().slice(0, 120)
+        : null;
+    const returnedBySherif = a.returnedBySherif === true;
 
     items.push({
       id: `alert:${a.id}`,
@@ -248,6 +304,12 @@ export function buildWorkerNotificationFeed(params: {
       sender: a.sentBy ? String(a.sentBy) : assignedByName || "HR Administration",
       assignedByName,
       assignedByRole,
+      taskStage,
+      workerNames,
+      finishedAtIso,
+      editsCount,
+      editsPreview,
+      returnedBySherif,
       isRead: Boolean(a.isRead),
       timestampMs: ts,
       cairoDate: cairoYmd(d),

@@ -19,8 +19,13 @@ import {
   deleteTask,
   getTaskAssigneeIds,
   getTaskAssignerLabel,
+  getTaskBriefItems,
+  getUnresolvedSherifEdits,
   canUserManageTask,
   isWorkerAdminOrAccountManager,
+  sanitizeBriefItems,
+  sanitizeHttpUrl,
+  sanitizeSubmissions,
   sanitizeSubtask,
   sanitizeSubtasks,
   type ProjectRow,
@@ -53,6 +58,7 @@ import {
   normalizeTaskStatus,
   parseTaskDueDate,
   parseTaskWorkspacePrefs,
+  partitionActiveAndArchivedTasks,
   resolveProjectName,
   saveTaskWorkspacePrefs,
   taskDateToCairoYmd,
@@ -71,7 +77,7 @@ import TasksCalendar from "./TasksCalendar";
 import TaskBoardView from "./TaskBoardView";
 import TaskDetailDrawer from "./TaskDetailDrawer";
 import ProjectGroupChatModal from "./ProjectGroupChatModal";
-import LinkifiedText, { stripRichHtml } from "./LinkifiedText";
+import LinkifiedText from "./LinkifiedText";
 import RichDescriptionEditor from "./RichDescriptionEditor";
 import { toast, confirmDialog } from "@/lib/worker/feedback";
 import { notifyAdmins } from "@/lib/worker/adminNotifications";
@@ -90,6 +96,8 @@ export type TasksPanelProps = {
   onFocusTaskHandled?: () => void;
   onToast?: (msg: string, kind?: "ok" | "err") => void;
   onNewAdminMessage?: () => void;
+  /** Optional shortcut to jump straight to a project's Client Data Vault. */
+  onOpenProjectVault?: (projectId: string) => void;
   /** Optional external filter preset trigger (e.g. Today Hero KPI strip or Cmd+K jump). */
   externalFilter?: TasksExternalFilter | null;
   /** Optional live unread chat notifications passed from DashboardApp to avoid a duplicate listener. */
@@ -112,11 +120,12 @@ const STATUS_OPTIONS: {
   label: string;
   dot?: string;
 }[] = [
-  { id: "all", label: "All" },
-  { id: "assigned", label: "To Do", dot: "bg-sky-500" },
-  { id: "in-progress", label: "In Progress", dot: "bg-amber-500" },
-  { id: "pending-approval", label: "In Review", dot: "bg-violet-500" },
-  { id: "completed", label: "Completed", dot: "bg-emerald-500" },
+  { id: "all", label: "Active" },
+  { id: "assigned", label: "Assigned", dot: "bg-sky-500" },
+  { id: "in-progress", label: "In Progress", dot: "bg-blue-500" },
+  { id: "edit", label: "AM Edit", dot: "bg-violet-500" },
+  { id: "pending-approval", label: "Review by Sherif", dot: "bg-amber-500" },
+  { id: "completed", label: "Archive", dot: "bg-emerald-500" },
 ];
 
 const PRIORITY_BADGE: Record<
@@ -146,23 +155,28 @@ const PRIORITY_BADGE: Record<
 };
 
 const STATUS_BADGE: Record<
-  "assigned" | "in-progress" | "pending-approval" | "completed",
+  "assigned" | "in-progress" | "edit" | "pending-approval" | "completed",
   { label: string; dot: string; cls: string }
 > = {
   assigned: {
-    label: "To Do",
+    label: "Assigned",
     dot: "bg-sky-500",
     cls: "border-sky-200/80 bg-sky-50/80 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/50 dark:text-sky-300",
   },
   "in-progress": {
     label: "In Progress",
-    dot: "bg-amber-500",
-    cls: "border-amber-200/80 bg-amber-50/80 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300",
+    dot: "bg-blue-500",
+    cls: "border-blue-200/80 bg-blue-50/80 text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300",
   },
-  "pending-approval": {
-    label: "In Review",
+  edit: {
+    label: "AM Edit",
     dot: "bg-violet-500",
     cls: "border-violet-200/80 bg-violet-50/80 text-violet-700 dark:border-violet-900/60 dark:bg-violet-950/50 dark:text-violet-300",
+  },
+  "pending-approval": {
+    label: "Review by Sherif",
+    dot: "bg-amber-500",
+    cls: "border-amber-200/80 bg-amber-50/80 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300",
   },
   completed: {
     label: "Completed",
@@ -235,6 +249,7 @@ export default function TasksPanel({
   focusTaskId,
   onFocusTaskHandled,
   onNewAdminMessage,
+  onOpenProjectVault,
   externalFilter,
   chatNotifications: externalChatNotifications,
 }: TasksPanelProps) {
@@ -277,7 +292,28 @@ export default function TasksPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [archiveExpanded, setArchiveExpanded] = useState(false);
+  const [filtersPopoverOpen, setFiltersPopoverOpen] = useState(false);
+  const filtersPopoverRef = useRef<HTMLDivElement>(null);
   const [inlineActionTaskId, setInlineActionTaskId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!filtersPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (filtersPopoverRef.current && !filtersPopoverRef.current.contains(e.target as Node)) {
+        setFiltersPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFiltersPopoverOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [filtersPopoverOpen]);
 
   // Apply external filter presets cleanly when `externalFilter.seq` increments
   const [appliedExternalSeq, setAppliedExternalSeq] = useState<number>(0);
@@ -625,6 +661,21 @@ export default function TasksPanel({
     [tasks, filterState, uid, projects, resolveAssigneeDisplay],
   );
 
+  // Partition active vs completed tasks so completed work stays archived out of the active workspace
+  const { active: activeFilteredTasks, archived: archivedFilteredTasks } = useMemo(
+    () => partitionActiveAndArchivedTasks(filteredTasks),
+    [filteredTasks],
+  );
+  const isArchiveOnlyView = statusFilter === "completed";
+  const visibleMainTasks = isArchiveOnlyView ? archivedFilteredTasks : activeFilteredTasks;
+
+  const extraFilterCount =
+    (priorityFilter !== "all" ? 1 : 0) +
+    (dueFilter !== "all" ? 1 : 0) +
+    (deptFilter !== "all" ? 1 : 0) +
+    (scopeFilter === "created-me" ? 1 : 0) +
+    (sortBy !== "smart" ? 1 : 0);
+
   // Tasks scoped to current filters EXCEPT selectedDate (so Calendar displays dots for matching project/filters)
   const calendarDotTasks = useMemo(() => {
     if (viewMode !== "calendar") return tasks;
@@ -635,15 +686,15 @@ export default function TasksPanel({
     );
   }, [viewMode, tasks, filterState, uid, projects, resolveAssigneeDisplay]);
 
-  // Project groups for List View
+  // Project groups for List View (active tasks only unless Archive status is explicitly selected)
   const projectGroups = useMemo(
     () =>
-      groupTasksByProject(filteredTasks, projects, {
+      groupTasksByProject(visibleMainTasks, projects, {
         sortBy,
         chatNotifications: activeChatNotifications,
         allTasks: tasks,
       }),
-    [filteredTasks, projects, sortBy, activeChatNotifications, tasks],
+    [visibleMainTasks, projects, sortBy, activeChatNotifications, tasks],
   );
 
   const clearAllFilters = () => {
@@ -768,14 +819,22 @@ export default function TasksPanel({
     setFormDesc(task.description || "");
     setFormDept(task.department || "general");
     setFormPriority(task.priority || "medium");
-    setFormStatus(task.status || "assigned");
+    setFormStatus(normalizeTaskStatus(task.status));
     setFormProjectId(task.projectId || "");
     setFormStartDate(startDateStr);
     setFormDueDate(dateStr);
     setFormPhoto(task.photo || "");
     const initialWorkerIds = getTaskAssigneeIds(task);
     setFormAssignedWorkerIds(initialWorkerIds.length > 0 ? initialWorkerIds : [uid]);
-    setFormSubtasks(task.subtasks || []);
+    setFormSubtasks(
+      getTaskBriefItems(task).map((item) => ({
+        id: item.id,
+        title: item.title,
+        description: item.description,
+        link: item.link,
+        completed: false,
+      })),
+    );
     setNewSubtaskInput("");
     setNewSubtaskDesc("");
     setNewSubtaskLink("");
@@ -788,11 +847,16 @@ export default function TasksPanel({
 
   const handleAddModalSubtask = () => {
     if (!newSubtaskInput.trim()) return;
+    const safeLink = newSubtaskLink.trim() ? sanitizeHttpUrl(newSubtaskLink) : null;
+    if (newSubtaskLink.trim() && !safeLink) {
+      toast.warning("Invalid URL — only http:// and https:// links are allowed.");
+      return;
+    }
     const item: Subtask = sanitizeSubtask({
-      id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `brief-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       title: newSubtaskInput.trim(),
       description: newSubtaskDesc.trim() || undefined,
-      link: newSubtaskLink.trim() || undefined,
+      link: safeLink ?? undefined,
       completed: false,
     });
     setFormSubtasks((prev) => [...prev, item]);
@@ -816,6 +880,9 @@ export default function TasksPanel({
       });
       const assigner = getTaskAssignerLabel(targetTask);
       const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
+      const teamNames = targetTask
+        ? getTaskAssigneeIds(targetTask).map((wId) => getWorkerDisplayName(wId)).filter(Boolean)
+        : [];
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
@@ -829,6 +896,8 @@ export default function TasksPanel({
         assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
+        taskStage: "in-progress",
+        workerNames: teamNames.length > 0 ? teamNames : [workerName || "Team Member"],
       });
       if (targetTask) {
         const coWorkers = getTaskAssigneeIds(targetTask).filter((wId) => wId && wId !== uid);
@@ -858,43 +927,86 @@ export default function TasksPanel({
         );
         return;
       }
+      const prevStage = normalizeTaskStatus(targetTask?.status);
+      if (prevStage === "completed") {
+        toast.warning("This task is already approved & completed by Sherif.");
+        return;
+      }
+      if (prevStage === "pending-approval") {
+        toast.warning("This task is currently under Review by Sherif.");
+        return;
+      }
+      const actor = workerName || "Team Member";
+      const finishedAtIso = new Date().toISOString();
+      const isResubmit = prevStage === "edit" || Boolean(targetTask?.returnedBySherif);
+
       await updateTask(db, id, {
-        status: "pending-approval",
-        submittedForApprovalAt: serverTimestamp(),
+        status: "edit",
+        finishedAt: serverTimestamp(),
+        finishedByUid: uid,
+        finishedByName: actor,
+        submittedForEditAt: serverTimestamp(),
       });
       if (activeTask?.id === id) {
-        setActiveTask((prev) => (prev ? { ...prev, status: "pending-approval" } : null));
+        setActiveTask((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: "edit",
+                finishedByUid: uid,
+                finishedByName: actor,
+              }
+            : null,
+        );
       }
       const assigner = getTaskAssignerLabel(targetTask);
       const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
+      const teamNames = targetTask
+        ? getTaskAssigneeIds(targetTask).map((wId) => getWorkerDisplayName(wId)).filter(Boolean)
+        : [];
+      const workerNames = teamNames.length > 0 ? teamNames : [actor];
+      const sherifUnresolved = getUnresolvedSherifEdits(targetTask);
+
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
-        eventType: "task_submitted_approval",
-        title: `Task Submitted for Review: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} submitted "${targetTask?.title || id}" for approval${assigner ? ` · Assigned by ${assigner}` : ""}.`,
+        eventType: isResubmit ? "task_edits_resubmitted" : "task_submitted_edit",
+        title: isResubmit
+          ? `Updated Edits Submitted to AM: ${targetTask?.title || "Directive"}`
+          : `Submitted to AM Edit: ${targetTask?.title || "Directive"}`,
+        body: isResubmit
+          ? `${actor} submitted updated edits for "${targetTask?.title || id}" to AM Edit${assigner ? ` · Assigned by ${assigner}` : ""}.`
+          : `${actor} finished "${targetTask?.title || id}" and submitted it to AM Edit${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
-        actorName: workerName || "Team Member",
+        actorName: actor,
         assignedByName: assigner,
         assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
+        taskStage: "edit",
+        workerNames,
+        finishedAtIso,
+        editsCount: sherifUnresolved.length > 0 ? sherifUnresolved.length : undefined,
+        returnedBySherif: Boolean(targetTask?.returnedBySherif),
       });
       if (targetTask) {
         const coWorkers = getTaskAssigneeIds(targetTask).filter((wId) => wId && wId !== uid);
         if (coWorkers.length > 0) {
           void sendWebPushToWorkers(db, {
             recipientUids: coWorkers,
-            title: `Task Submitted for Review: ${targetTask.title || "Directive"}`,
-            body: `${workerName || "Teammate"} submitted "${targetTask.title || id}" for admin approval.`,
+            title: isResubmit
+              ? `Updated Edits Submitted: ${targetTask.title || "Directive"}`
+              : `Submitted to AM Edit: ${targetTask.title || "Directive"}`,
+            body: `${actor} submitted "${targetTask.title || id}" to AM Edit.`,
             tab: "tasks",
             taskId: id,
           });
         }
       }
-      toast.success("Submitted for review", {
-        description: "Admin & Account Manager notified. You can undo anytime before approval.",
+      toast.success(isResubmit ? "Updated edits submitted to AM" : "Submitted to AM Edit", {
+        description:
+          "Your Account Manager & Sherif were notified. AM will review and forward to Sherif.",
         action: {
           label: "Undo",
           onClick: () => void undoSubmission(id),
@@ -902,7 +1014,7 @@ export default function TasksPanel({
       });
       await refresh();
     } catch {
-      toast.error("Could not submit task");
+      toast.error("Could not submit task to AM Edit");
     }
   }
 
@@ -915,23 +1027,42 @@ export default function TasksPanel({
         );
         return;
       }
+      const prevStage = normalizeTaskStatus(targetTask?.status);
+      if (prevStage === "completed") {
+        toast.warning("This task is already approved & completed by Sherif.");
+        return;
+      }
+      if (prevStage === "pending-approval") {
+        toast.warning("This task is currently under Review by Sherif and cannot be reverted.");
+        return;
+      }
       await updateTask(db, id, {
         status: "in-progress",
-        submittedForApprovalAt: null,
+        submittedForEditAt: null,
       });
       if (activeTask?.id === id) {
         setActiveTask((prev) =>
-          prev ? { ...prev, status: "in-progress", submittedForApprovalAt: undefined } : null,
+          prev
+            ? {
+                ...prev,
+                status: "in-progress",
+                submittedForEditAt: undefined,
+                submittedForApprovalAt: undefined,
+              }
+            : null,
         );
       }
       const assigner = getTaskAssignerLabel(targetTask);
       const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
+      const teamNames = targetTask
+        ? getTaskAssigneeIds(targetTask).map((wId) => getWorkerDisplayName(wId)).filter(Boolean)
+        : [];
       void notifyAdmins(db, {
         targetRoles: ["super_admin", "ops_admin"],
         category: "task",
         eventType: "task_submission_undone",
         title: `Submission Reverted: ${targetTask?.title || "Directive"}`,
-        body: `${workerName || "Team Member"} reverted "${targetTask?.title || id}" back to In Progress for further edits${assigner ? ` · Assigned by ${assigner}` : ""}.`,
+        body: `${workerName || "Team Member"} reverted "${targetTask?.title || id}" back to In Progress for further work${assigner ? ` · Assigned by ${assigner}` : ""}.`,
         href: `/admin/tasks?task=${encodeURIComponent(id)}`,
         actorUid: uid,
         actorName: workerName || "Team Member",
@@ -939,6 +1070,8 @@ export default function TasksPanel({
         assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
+        taskStage: "in-progress",
+        workerNames: teamNames.length > 0 ? teamNames : [workerName || "Team Member"],
       });
       toast.success("Submission reverted", {
         description: "Task returned to In Progress for further edits.",
@@ -996,6 +1129,8 @@ export default function TasksPanel({
         assignedByEmail: assignerEmail,
         taskId: id,
         projectId: targetTask?.projectId,
+        taskStage: "in-progress",
+        workerNames: [workerName || "Team Member"],
       });
       toast.success("Task claimed", {
         description: "You are now assigned and moved to In Progress.",
@@ -1066,6 +1201,12 @@ export default function TasksPanel({
         (pAccountId && typeof p?.clientName === "string" && p.clientName.trim()) ||
         null;
 
+      const sanitizedBriefItems = sanitizeBriefItems(formSubtasks);
+      const sanitizedSubtasks = sanitizeSubtasks(formSubtasks);
+      const workerNamesList = formAssignedWorkerIds
+        .map((id) => getWorkerDisplayName(id))
+        .filter(Boolean);
+
       if (modalMode === "create") {
         const createdTaskId = await createTask(db, {
           title: formTitle.trim(),
@@ -1082,7 +1223,8 @@ export default function TasksPanel({
           startDate: ymdToNoonUtcDate(formStartDate),
           dueDate: ymdToNoonUtcDate(formDueDate),
           photo: formPhoto.trim() || null,
-          subtasks: sanitizeSubtasks(formSubtasks),
+          briefItems: sanitizedBriefItems,
+          subtasks: sanitizedSubtasks,
           createdBy: uid,
           createdByName: workerName || "Team Member",
           createdByEmail: workerEmail,
@@ -1103,6 +1245,8 @@ export default function TasksPanel({
           assignedByEmail: workerEmail || null,
           taskId: createdTaskId,
           projectId: formProjectId || undefined,
+          taskStage: "assigned",
+          workerNames: workerNamesList,
         });
         toast.success("Task created & assigned", { description: `Assigned to ${assignedNames}` });
       } else if (modalMode === "edit" && editId) {
@@ -1117,20 +1261,37 @@ export default function TasksPanel({
           setFormSaving(false);
           return;
         }
+        const currentStage = normalizeTaskStatus(targetTask?.status);
+        const isLockedBySherif =
+          currentStage === "pending-approval" || currentStage === "completed";
+        const safeNextStatus =
+          formStatus === "assigned" || formStatus === "in-progress" || formStatus === "edit"
+            ? formStatus
+            : "in-progress";
+
         const updateData: Record<string, unknown> = {
           title: formTitle.trim(),
           description: formDesc.trim(),
           department: formDept,
           priority: formPriority,
-          status: formStatus,
           assignedTo: assignedToVal,
           assignedWorkerIds: formAssignedWorkerIds,
           assignedWorkerName: assignedNames || "Unassigned",
           startDate: ymdToNoonUtcDate(formStartDate),
           dueDate: ymdToNoonUtcDate(formDueDate),
           photo: formPhoto.trim() || null,
-          subtasks: sanitizeSubtasks(formSubtasks),
+          briefItems: sanitizedBriefItems,
+          subtasks: sanitizedSubtasks,
         };
+        if (!isLockedBySherif) {
+          updateData.status = safeNextStatus;
+          if (safeNextStatus === "edit" && currentStage !== "edit") {
+            updateData.finishedAt = serverTimestamp();
+            updateData.finishedByUid = uid;
+            updateData.finishedByName = workerName || "Team Member";
+            updateData.submittedForEditAt = serverTimestamp();
+          }
+        }
         if (formProjectId) {
           updateData.projectId = formProjectId;
           updateData.projectName = projName;
@@ -1190,6 +1351,10 @@ export default function TasksPanel({
           assignedByEmail: assignerEmail,
           taskId: editId,
           projectId: formProjectId || undefined,
+          taskStage: isLockedBySherif ? currentStage : safeNextStatus,
+          workerNames: workerNamesList,
+          finishedAtIso:
+            !isLockedBySherif && safeNextStatus === "edit" ? new Date().toISOString() : undefined,
         });
         toast.success("Task updated", { description: `Assigned to ${assignedNames}` });
       }
@@ -1212,10 +1377,16 @@ export default function TasksPanel({
     const pr = PRIORITY_BADGE[priorityKey];
     const due = getTaskDueStatus(task);
     const startDate = parseTaskDueDate(task.startDate);
-    const isRevision = statusKey === "in-progress" && Boolean(task.rejectionReason);
-    const subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
-    const completedSub = subtasks.filter((s) => s.completed).length;
-    const subPct = subtasks.length > 0 ? Math.round((completedSub / subtasks.length) * 100) : 0;
+    const unresolvedSherifEdits = getUnresolvedSherifEdits(task);
+    const hasSherifEdits =
+      statusKey === "edit" &&
+      (Boolean(task.returnedBySherif) || unresolvedSherifEdits.length > 0);
+    const isRevision =
+      (statusKey === "in-progress" || statusKey === "edit") &&
+      Boolean(task.rejectionReason) &&
+      !hasSherifEdits;
+    const briefItems = getTaskBriefItems(task);
+    const submissions = sanitizeSubmissions(task.submissions);
     const canManage = canManageTask(task);
     const assigneeLabel = resolveAssigneeDisplay(task);
     const isUnassigned = assigneeLabel === "Unassigned";
@@ -1232,8 +1403,8 @@ export default function TasksPanel({
         onClick={() => setActiveTask(task)}
         className="group flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-zinc-50/90 dark:hover:bg-zinc-800/45 sm:flex-row sm:items-center sm:justify-between cursor-pointer"
       >
-        <div className="min-w-0 flex-1 space-y-1.5">
-          {/* Primary line: status dot + title + badges */}
+        <div className="min-w-0 flex-1 space-y-1">
+          {/* Line 1: status dot + title + high/urgent priority only + project + unread chat */}
           <div className="flex flex-wrap items-center gap-2">
             <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} aria-hidden />
             <h4
@@ -1247,12 +1418,14 @@ export default function TasksPanel({
               {task.title || "Untitled Task"}
             </h4>
 
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${pr.cls}`}
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${pr.dot}`} aria-hidden />
-              {pr.label}
-            </span>
+            {(priorityKey === "urgent" || priorityKey === "high") && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${pr.cls}`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${pr.dot}`} aria-hidden />
+                {pr.label}
+              </span>
+            )}
 
             {showProjectTag && projLabel && (
               <span
@@ -1261,22 +1434,6 @@ export default function TasksPanel({
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${projAccent.dot}`} aria-hidden />
                 <span className="truncate">{projLabel}</span>
-              </span>
-            )}
-
-            {task.accountName && (
-              <span
-                dir="auto"
-                className="inline-flex max-w-[140px] items-center truncate rounded-md border border-indigo-200/80 bg-indigo-50/75 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
-                title={`Account: ${task.accountName}`}
-              >
-                Account: {task.accountName}
-              </span>
-            )}
-
-            {task.department && (
-              <span className="rounded-md border border-zinc-200/75 bg-zinc-50 px-1.5 py-0.5 text-[10px] font-medium capitalize text-zinc-600 dark:border-zinc-800 dark:bg-zinc-800/70 dark:text-zinc-400">
-                {task.department.replace(/-/g, " ")}
               </span>
             )}
 
@@ -1304,18 +1461,8 @@ export default function TasksPanel({
             )}
           </div>
 
-          {/* Description snippet */}
-          {task.description && stripRichHtml(task.description) && (
-            <div
-              dir="auto"
-              className="line-clamp-1 pl-4 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400"
-            >
-              <LinkifiedText text={task.description} />
-            </div>
-          )}
-
-          {/* Metadata strip: subtasks micro-bar, dates, assignee, creator */}
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">
+          {/* Line 2: quiet single metadata line (Due · Assignee · Assigned by · 📋N · 📎N) */}
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">
             {due.hasDue && (
               <span
                 className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
@@ -1329,20 +1476,6 @@ export default function TasksPanel({
                 }`}
                 title={`Due ${due.shortDate}`}
               >
-                <svg
-                  className="h-3 w-3 shrink-0"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={1.75}
-                  aria-hidden
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"
-                  />
-                </svg>
                 <span>{due.badgeLabel}</span>
                 {due.tone !== "completed" && due.badgeLabel !== due.shortDate && (
                   <span className="opacity-70">· {due.shortDate}</span>
@@ -1351,7 +1484,7 @@ export default function TasksPanel({
             )}
 
             {startDate && !due.hasDue && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 tabular-nums dark:bg-zinc-800 dark:text-zinc-400">
+              <span className="text-[10.5px] tabular-nums text-zinc-500 dark:text-zinc-400">
                 Start{" "}
                 {startDate.toLocaleDateString("en-US", {
                   timeZone: "Africa/Cairo",
@@ -1361,40 +1494,7 @@ export default function TasksPanel({
               </span>
             )}
 
-            {subtasks.length > 0 && (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100/90 px-2 py-0.5 text-[10px] font-medium text-zinc-600 tabular-nums dark:bg-zinc-800/90 dark:text-zinc-300"
-                title={`${completedSub} of ${subtasks.length} subtasks completed`}
-              >
-                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
-                  <span
-                    className={`block h-full rounded-full transition-all duration-300 ${
-                      completedSub === subtasks.length ? "bg-emerald-500" : "bg-red-500"
-                    }`}
-                    style={{ width: `${subPct}%` }}
-                  />
-                </span>
-                <span>
-                  {completedSub}/{subtasks.length} subtasks
-                </span>
-              </span>
-            )}
-
             <span className="inline-flex items-center gap-1">
-              <svg
-                className="h-3.5 w-3.5 text-zinc-400 dark:text-zinc-500"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={1.75}
-                aria-hidden
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z"
-                />
-              </svg>
               {isUnassigned ? (
                 <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
                   Unassigned
@@ -1413,12 +1513,60 @@ export default function TasksPanel({
                 (task.assignedBy && task.assignedBy === uid) ||
                 (!task.assignedBy && task.createdBy === uid);
               return (
-                <span className="inline-flex items-center gap-1 rounded-md border border-zinc-200/75 bg-zinc-50/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-zinc-800 dark:bg-zinc-800/60 dark:text-zinc-300">
-                  Assigned by {isSelf ? "You" : assignerLabel}
+                <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                  · Assigned by {isSelf ? "You" : assignerLabel}
                 </span>
               );
             })()}
+
+            {briefItems.length > 0 && (
+              <span
+                className="text-[10.5px] font-medium text-zinc-500 tabular-nums dark:text-zinc-400"
+                title={`${briefItems.length} Brief & Strategy item${briefItems.length === 1 ? "" : "s"}`}
+              >
+                · 📋 {briefItems.length}
+              </span>
+            )}
+
+            {submissions.length > 0 && (
+              <span
+                className="text-[10.5px] font-semibold text-violet-700 tabular-nums dark:text-violet-300"
+                title={`${submissions.length} submitted file${submissions.length === 1 ? "" : "s"}`}
+              >
+                · 📎 {submissions.length}
+              </span>
+            )}
           </div>
+
+          {hasSherifEdits && (
+            <div className="ml-4 mt-1.5 flex items-start gap-2 rounded-xl border border-red-300/90 bg-red-50/90 px-3 py-2 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-200">
+              <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-red-600 text-[10px] font-bold text-white">
+                !
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="font-bold text-red-700 dark:text-red-300">
+                  Edits by Sherif
+                  {unresolvedSherifEdits.length > 0
+                    ? ` (${unresolvedSherifEdits.length} open)`
+                    : ""}
+                </p>
+                {unresolvedSherifEdits[0] ? (
+                  <p dir="auto" className="mt-0.5 line-clamp-2 leading-relaxed">
+                    {unresolvedSherifEdits[0].fileName && (
+                      <span className="mr-1 font-semibold">
+                        📄 {unresolvedSherifEdits[0].fileName}:
+                      </span>
+                    )}
+                    {unresolvedSherifEdits[0].notes}
+                  </p>
+                ) : task.rejectionReason ? (
+                  <p dir="auto" className="mt-0.5 line-clamp-2 leading-relaxed">
+                    {task.rejectionReason}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          )}
 
           {isRevision && (
             <div className="ml-4 mt-1.5 flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
@@ -1502,7 +1650,7 @@ export default function TasksPanel({
                     }
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-violet-700 active:scale-[0.98] disabled:opacity-60 cursor-pointer"
-                  title="Submit for review"
+                  title="Submit work to Account Manager Edit stage"
                 >
                   {inlineActionTaskId === task.id ? (
                     <span className="h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
@@ -1522,29 +1670,49 @@ export default function TasksPanel({
                       />
                     </svg>
                   )}
-                  <span>Submit for Review</span>
+                  <span>Submit to AM Edit</span>
                 </button>
               )}
 
-              {statusKey === "pending-approval" && (
-                <button
-                  type="button"
-                  disabled={inlineActionTaskId === task.id}
-                  onClick={async (e) => {
-                    e.stopPropagation();
-                    setInlineActionTaskId(task.id);
-                    try {
-                      await undoSubmission(task.id);
-                    } finally {
-                      setInlineActionTaskId(null);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
-                  title="Undo submission and return to In Progress"
-                >
-                  {inlineActionTaskId === task.id ? (
-                    <span className="h-3 w-3 animate-spin rounded-full border-2 border-zinc-600 border-t-transparent" />
-                  ) : (
+              {statusKey === "edit" && (
+                <>
+                  {hasSherifEdits && (
+                    <button
+                      type="button"
+                      disabled={inlineActionTaskId === task.id}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        setInlineActionTaskId(task.id);
+                        try {
+                          await submitApproval(task.id);
+                        } finally {
+                          setInlineActionTaskId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-red-700 active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+                      title="Submit updated edits back to AM"
+                    >
+                      {inlineActionTaskId === task.id && (
+                        <span className="h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                      )}
+                      <span>Resubmit Edits</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={inlineActionTaskId === task.id}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      setInlineActionTaskId(task.id);
+                      try {
+                        await undoSubmission(task.id);
+                      } finally {
+                        setInlineActionTaskId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
+                    title="Move back to In Progress"
+                  >
                     <svg
                       className="h-3.5 w-3.5"
                       fill="none"
@@ -1559,9 +1727,18 @@ export default function TasksPanel({
                         d="M9 15L3 9m0 0l6-6M3 9h12a6 6 0 010 12h-3"
                       />
                     </svg>
-                  )}
-                  <span>Undo</span>
-                </button>
+                    <span>Undo</span>
+                  </button>
+                </>
+              )}
+
+              {statusKey === "pending-approval" && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50/90 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  title="Waiting for Sherif's final approval"
+                >
+                  ⏳ Sherif Review
+                </span>
               )}
             </>
           ) : (
@@ -1645,6 +1822,177 @@ export default function TasksPanel({
           )}
         </div>
       </div>
+    );
+  };
+
+  // Compact muted 1-line row for Completed Archive items (click opens Drawer)
+  const renderArchivedRow = (task: TaskRow) => {
+    const projLabel = task.projectId
+      ? resolveProjectName(task.projectId, projects, task.projectName)
+      : task.projectName?.trim() || "";
+    const projAccent = getProjectAccent(task.projectId);
+    const archivedDate = parseTaskDueDate(task.finishedAt ?? task.dueDate ?? task.updatedAt);
+    const dateStr = archivedDate
+      ? archivedDate.toLocaleDateString("en-US", {
+          timeZone: "Africa/Cairo",
+          month: "short",
+          day: "numeric",
+        })
+      : "";
+    const taskUnread = unreadChats.byTaskId[task.id] ?? 0;
+
+    return (
+      <button
+        key={task.id}
+        type="button"
+        onClick={() => setActiveTask(task)}
+        className="group flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-zinc-100/75 dark:hover:bg-zinc-800/50 cursor-pointer"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <svg
+            className="h-4 w-4 shrink-0 text-emerald-500/80 dark:text-emerald-400/80"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth={2}
+            aria-hidden
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+            />
+          </svg>
+          <span
+            dir="auto"
+            className="truncate text-xs font-medium text-zinc-500 line-through decoration-zinc-300 transition-colors group-hover:text-zinc-800 dark:text-zinc-400 dark:decoration-zinc-700 dark:group-hover:text-zinc-200"
+          >
+            {task.title || "Untitled Task"}
+          </span>
+          {projLabel && (
+            <span
+              dir="auto"
+              className={`hidden max-w-[130px] shrink-0 items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium opacity-75 sm:inline-flex ${projAccent.pill}`}
+            >
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${projAccent.dot}`} aria-hidden />
+              <span className="truncate">{projLabel}</span>
+            </span>
+          )}
+          {taskUnread > 0 && (
+            <span className="inline-flex shrink-0 items-center rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white tabular-nums">
+              {taskUnread}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 text-[11px] text-zinc-400 tabular-nums dark:text-zinc-500">
+          {dateStr && <span>{dateStr}</span>}
+          <span className="hidden text-[10px] font-medium text-emerald-600/80 dark:text-emerald-400/80 sm:inline">
+            Done
+          </span>
+        </div>
+      </button>
+    );
+  };
+
+  // Collapsible Completed Archive section rendered quietly below active tasks
+  const renderCompletedArchiveSection = (
+    items: TaskRow[],
+    opts?: { title?: string; alwaysExpanded?: boolean },
+  ) => {
+    if (items.length === 0) return null;
+    const expanded = opts?.alwaysExpanded ? true : archiveExpanded;
+    const heading = opts?.alwaysExpanded
+      ? "Archive View"
+      : opts?.title || "Completed Archive";
+
+    return (
+      <section aria-label="Completed Archive" className="mft-archive-bar">
+        {opts?.alwaysExpanded ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
+            <div className="flex items-center gap-2">
+              <svg
+                className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0l-3-3m3 3l3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z"
+                />
+              </svg>
+              <h3 className="text-xs font-bold text-zinc-700 dark:text-zinc-200">
+                {heading} ({items.length})
+              </h3>
+              <span className="hidden text-[11px] text-zinc-400 sm:inline">
+                · أرشيف المهام المكتملة
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusFilter("all")}
+              className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-zinc-600 transition-colors hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:text-white cursor-pointer"
+            >
+              Back to Active
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setArchiveExpanded((v) => !v)}
+            className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-zinc-100/70 dark:hover:bg-zinc-800/45 cursor-pointer"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <svg
+                className="h-4 w-4 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1.85}
+                aria-hidden
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z"
+                />
+              </svg>
+              <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                {heading}
+              </span>
+              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 tabular-nums dark:bg-emerald-950/60 dark:text-emerald-300">
+                {items.length}
+              </span>
+              <span className="hidden text-[11px] text-zinc-400 sm:inline">
+                · أرشيف المهام المكتملة
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
+              <span>{expanded ? "Hide" : "Show"}</span>
+              <svg
+                className={`h-3.5 w-3.5 transition-transform duration-150 ${expanded ? "rotate-180" : ""}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
+              </svg>
+            </div>
+          </button>
+        )}
+
+        {expanded && (
+          <div className="divide-y divide-zinc-200/70 border-t border-zinc-200/75 dark:divide-zinc-800/70 dark:border-zinc-800/80">
+            {items.map((t) => renderArchivedRow(t))}
+          </div>
+        )}
+      </section>
     );
   };
 
@@ -1795,21 +2143,21 @@ export default function TasksPanel({
         aria-labelledby={projectTabDomId(projectFilter)}
         className="space-y-4"
       >
-      {/* ── 2. Project Overview Banner (when a specific project is selected) OR Workspace KPI Strip ── */}
-      {selectedProjectSummary ? (
+      {/* ── 2. Selected Project Compact Banner (replaces duplicate 6-card KPI grid) ── */}
+      {selectedProjectSummary && (
         <section
           aria-label={`${selectedProjectSummary.name} overview`}
-          className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+          className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900"
         >
           <div className={`h-1 w-full ${selectedProjectSummary.accent.bar}`} aria-hidden />
-          <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
-            <div className="min-w-0 flex-1 space-y-2.5">
+          <div className="flex flex-col gap-3 px-4 py-3.5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span
-                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${selectedProjectSummary.accent.softBg}`}
+                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${selectedProjectSummary.accent.softBg}`}
                 >
                   <svg
-                    className="h-4 w-4"
+                    className="h-3.5 w-3.5"
                     fill="none"
                     viewBox="0 0 24 24"
                     stroke="currentColor"
@@ -1824,60 +2172,73 @@ export default function TasksPanel({
                   </svg>
                 </span>
                 <div className="min-w-0">
-                  <h3
-                    dir="auto"
-                    className="truncate text-base font-bold tracking-tight text-zinc-900 dark:text-white"
-                  >
-                    {selectedProjectSummary.name}
-                  </h3>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-                    {selectedProjectSummary.completedCount} of {selectedProjectSummary.totalCount}{" "}
-                    completed ({selectedProjectSummary.completionRate}%)
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3
+                      dir="auto"
+                      className="truncate text-sm font-bold tracking-tight text-zinc-900 dark:text-white"
+                    >
+                      {selectedProjectSummary.name}
+                    </h3>
+                    <span className="text-[11px] font-medium text-zinc-500 tabular-nums dark:text-zinc-400">
+                      {selectedProjectSummary.openCount} open · {selectedProjectSummary.completedCount}/{selectedProjectSummary.totalCount} done ({selectedProjectSummary.completionRate}%)
+                    </span>
+                    {selectedProjectSummary.overdueCount > 0 && (
+                      <span className="rounded-md bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 tabular-nums dark:bg-red-950/50 dark:text-red-300">
+                        {selectedProjectSummary.overdueCount} overdue
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {/* Project Completion Progress Bar */}
-              <div className="max-w-xl space-y-1.5">
-                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${
-                      selectedProjectSummary.completionRate === 100
-                        ? "bg-emerald-500"
-                        : selectedProjectSummary.accent.bar
-                    }`}
-                    style={{ width: `${selectedProjectSummary.completionRate}%` }}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
-                  <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                    Open: {selectedProjectSummary.openCount}
-                  </span>
-                  <span className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 font-semibold text-violet-700 dark:bg-violet-950/50 dark:text-violet-300">
-                    In Review: {selectedProjectSummary.inReviewCount}
-                  </span>
-                  {selectedProjectSummary.overdueCount > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-red-50 px-2 py-0.5 font-semibold text-red-700 dark:bg-red-950/50 dark:text-red-300">
-                      Overdue: {selectedProjectSummary.overdueCount}
-                    </span>
-                  )}
-                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
-                    Done: {selectedProjectSummary.completedCount}
-                  </span>
-                </div>
+              {/* Subtle 1-line Project Completion Progress Bar */}
+              <div className="h-1.5 max-w-md overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    selectedProjectSummary.completionRate === 100
+                      ? "bg-emerald-500"
+                      : selectedProjectSummary.accent.bar
+                  }`}
+                  style={{ width: `${selectedProjectSummary.completionRate}%` }}
+                />
               </div>
             </div>
 
             {/* Banner Quick Actions */}
             <div className="flex flex-wrap items-center gap-2">
+              {!selectedProjectSummary.isGeneral && onOpenProjectVault && (
+                <button
+                  type="button"
+                  onClick={() => onOpenProjectVault(selectedProjectSummary.id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200/90 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/45 dark:text-sky-300 dark:hover:bg-sky-950/70 cursor-pointer"
+                  title={`Open Client Data Vault for ${selectedProjectSummary.name}`}
+                >
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={1.75}
+                    aria-hidden
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+                    />
+                  </svg>
+                  <span>Client Data</span>
+                </button>
+              )}
+
               {!selectedProjectSummary.isGeneral && (
                 <button
                   type="button"
                   onClick={() => openProjectChatById(selectedProjectSummary.id)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200/90 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/45 dark:text-red-300 dark:hover:bg-red-950/70 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200/90 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/45 dark:text-red-300 dark:hover:bg-red-950/70 cursor-pointer"
                 >
                   <svg
-                    className="h-4 w-4"
+                    className="h-3.5 w-3.5"
                     fill="none"
                     viewBox="0 0 24 24"
                     stroke="currentColor"
@@ -1902,7 +2263,7 @@ export default function TasksPanel({
               <button
                 type="button"
                 onClick={() => openCreateModal(selectedProjectSummary.id)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
               >
                 <svg
                   className="h-3.5 w-3.5"
@@ -1920,307 +2281,20 @@ export default function TasksPanel({
               <button
                 type="button"
                 onClick={() => setProjectFilter(ALL_PROJECTS_ID)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 cursor-pointer"
               >
-                <span>Show All Projects</span>
+                <span>Show All</span>
               </button>
             </div>
           </div>
         </section>
-      ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-          <button
-            type="button"
-            onClick={() => {
-              setStatusFilter("all");
-              setDueFilter("all");
-            }}
-            className="rounded-2xl border border-zinc-200/85 bg-white p-3.5 text-left shadow-xs transition-all hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700 cursor-pointer"
-          >
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Open Tasks</p>
-            <p className="mt-1 text-2xl font-bold tracking-tight text-zinc-900 tabular-nums dark:text-white">
-              {contextCounts.total - contextCounts.completed}
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setStatusFilter(statusFilter === "in-progress" ? "all" : "in-progress");
-              setDueFilter("all");
-            }}
-            className={`rounded-2xl border p-3.5 text-left shadow-xs transition-all cursor-pointer ${
-              statusFilter === "in-progress"
-                ? "border-amber-400 bg-amber-50/70 dark:border-amber-700 dark:bg-amber-950/30"
-                : "border-zinc-200/85 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700"
-            }`}
-          >
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">In Progress</p>
-            <p className="mt-1 text-2xl font-bold tracking-tight text-amber-600 tabular-nums dark:text-amber-400">
-              {contextCounts.inProgress}
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setStatusFilter(statusFilter === "pending-approval" ? "all" : "pending-approval");
-              setDueFilter("all");
-            }}
-            className={`rounded-2xl border p-3.5 text-left shadow-xs transition-all cursor-pointer ${
-              statusFilter === "pending-approval"
-                ? "border-violet-400 bg-violet-50/70 dark:border-violet-700 dark:bg-violet-950/30"
-                : "border-zinc-200/85 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700"
-            }`}
-          >
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">In Review</p>
-            <p className="mt-1 text-2xl font-bold tracking-tight text-violet-600 tabular-nums dark:text-violet-400">
-              {contextCounts.inReview}
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setDueFilter(dueFilter === "overdue" ? "all" : "overdue");
-              setStatusFilter("all");
-            }}
-            className={`rounded-2xl border p-3.5 text-left shadow-xs transition-all cursor-pointer ${
-              dueFilter === "overdue"
-                ? "border-red-400 bg-red-50/70 dark:border-red-700 dark:bg-red-950/30"
-                : "border-zinc-200/85 bg-white hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700"
-            }`}
-          >
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Overdue</p>
-            <p
-              className={`mt-1 text-2xl font-bold tracking-tight tabular-nums ${
-                contextCounts.overdue > 0
-                  ? "text-red-600 dark:text-red-400"
-                  : "text-zinc-900 dark:text-white"
-              }`}
-            >
-              {contextCounts.overdue}
-            </p>
-          </button>
-
-          <div className="col-span-2 rounded-2xl border border-zinc-200/85 bg-white p-3.5 shadow-xs sm:col-span-1 dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="flex items-center justify-between">
-              <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Completion</p>
-              <span className="text-[10px] font-semibold text-zinc-400 tabular-nums">
-                {contextCounts.completed}/{contextCounts.total}
-              </span>
-            </div>
-            <p className="mt-1 text-2xl font-bold tracking-tight text-emerald-600 tabular-nums dark:text-emerald-400">
-              {contextCounts.completionRate}%
-            </p>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-              <div
-                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                style={{ width: `${contextCounts.completionRate}%` }}
-              />
-            </div>
-          </div>
-        </div>
       )}
 
-      {/* ── 3. Multi-Dimensional Organization & Control Bar ── */}
-      <div className="space-y-3 rounded-2xl border border-zinc-200/85 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        {/* Top Control Row: Scope Switcher + View Mode + Group by Project + New Task */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Scope Segmented Switcher */}
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-zinc-200/85 bg-zinc-100/80 p-1 dark:border-zinc-800 dark:bg-zinc-950/70">
-            {[
-              { id: "assigned-me" as const, label: "My Tasks", count: workspaceCounts.assignedMe },
-              { id: "all" as const, label: "All Tasks", count: workspaceCounts.total },
-              { id: "created-me" as const, label: "Created by Me", count: workspaceCounts.createdMe },
-            ].map((item) => {
-              const active = scopeFilter === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setScopeFilter(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                    active
-                      ? "bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white"
-                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
-                  }`}
-                >
-                  <span>{item.label}</span>
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
-                      active
-                        ? "bg-zinc-100 text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200"
-                        : "bg-zinc-200/70 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
-                    }`}
-                  >
-                    {item.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Right side: Group Toggle + View Switcher + New Task */}
-          <div className="flex flex-wrap items-center gap-2">
-            {viewMode === "list" && (
-              <button
-                type="button"
-                aria-pressed={groupByProject}
-                onClick={() => setGroupByProject(!groupByProject)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                  groupByProject
-                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-200 dark:bg-zinc-100 dark:text-zinc-900"
-                    : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:text-white"
-                }`}
-                title="Toggle grouping tasks by project in List View"
-              >
-                <svg
-                  className="h-3.5 w-3.5"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={1.75}
-                  aria-hidden
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z"
-                  />
-                </svg>
-                <span>Group by Project</span>
-              </button>
-            )}
-
-            {/* View Mode Switcher */}
-            <div
-              role="tablist"
-              aria-label="Task view mode"
-              onKeyDown={handleViewTabKeyDown}
-              className="inline-flex items-center rounded-xl border border-zinc-200/85 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-950/70"
-            >
-              {(
-                [
-                  {
-                    id: "list" as const,
-                    label: "List",
-                    icon: "M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5",
-                  },
-                  {
-                    id: "board" as const,
-                    label: "Board",
-                    icon: "M9 4.5v15m6-15v15m-10.875 0h15.75c.621 0 1.125-.504 1.125-1.125V5.625c0-.621-.504-1.125-1.125-1.125H4.125C3.504 4.5 3 5.004 3 5.625v12.75c0 .621.504 1.125 1.125 1.125z",
-                  },
-                  {
-                    id: "calendar" as const,
-                    label: "Calendar",
-                    icon: "M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5",
-                  },
-                ] as const
-              ).map((v) => {
-                const active = viewMode === v.id;
-                return (
-                  <button
-                    key={v.id}
-                    id={`tasks-view-tab-${v.id}`}
-                    ref={(el) => {
-                      viewTabRefs.current[v.id] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    aria-controls="tasks-view-tabpanel"
-                    tabIndex={active ? 0 : -1}
-                    onClick={() => setViewMode(v.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                      active
-                        ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-white"
-                        : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
-                    }`}
-                  >
-                    <svg
-                      className="h-3.5 w-3.5"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={1.75}
-                      aria-hidden
-                    >
-                      <path strokeLinecap="round" strokeLinejoin="round" d={v.icon} />
-                    </svg>
-                    <span className="hidden sm:inline">{v.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => openCreateModal()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-all hover:bg-red-700 active:scale-[0.98] cursor-pointer"
-            >
-              <svg
-                className="h-3.5 w-3.5"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth={2.2}
-                aria-hidden
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-              </svg>
-              <span>New Task</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Status Quick Chips Row */}
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-3 dark:border-zinc-800/80">
-          {STATUS_OPTIONS.map((opt) => {
-            const active = statusFilter === opt.id;
-            const count =
-              opt.id === "all"
-                ? contextCounts.total
-                : opt.id === "assigned"
-                  ? contextCounts.todo
-                  : opt.id === "in-progress"
-                    ? contextCounts.inProgress
-                    : opt.id === "pending-approval"
-                      ? contextCounts.inReview
-                      : contextCounts.completed;
-
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setStatusFilter(opt.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
-                  active
-                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900"
-                    : "border-zinc-200/85 bg-zinc-50/70 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-300 dark:hover:border-zinc-700"
-                }`}
-              >
-                {opt.dot && <span className={`h-1.5 w-1.5 rounded-full ${opt.dot}`} aria-hidden />}
-                <span>{opt.label}</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
-                    active
-                      ? "bg-white/20 text-current dark:bg-zinc-900/15"
-                      : "bg-zinc-200/70 text-zinc-500 dark:bg-zinc-700/80 dark:text-zinc-300"
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Search + Priority + Due + Department + Smart Sort Row */}
+      {/* ── 3. Clean 2-Row Organization & Control Bar ── */}
+      <div className="space-y-2.5 rounded-2xl border border-zinc-200/80 bg-white p-3.5 shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+        {/* Row 1: Search + Scope + View + Filters Popover + New Task */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[210px] flex-1">
+          <div className="relative min-w-[200px] flex-1">
             <svg
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400"
               fill="none"
@@ -2239,8 +2313,8 @@ export default function TasksPanel({
               dir="auto"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search title, project, description, assignee…"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50/60 py-2 pl-9 pr-8 text-xs text-zinc-900 placeholder:text-zinc-400 transition-all focus:border-red-500 focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-zinc-950/70 dark:text-zinc-100 dark:focus:bg-zinc-950"
+              placeholder="Search tasks, projects, assignees…"
+              className="w-full rounded-xl border border-zinc-200 bg-zinc-50/60 py-1.5 pl-9 pr-8 text-xs text-zinc-900 placeholder:text-zinc-400 transition-all focus:border-red-500 focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-zinc-950/70 dark:text-zinc-100 dark:focus:bg-zinc-950"
             />
             {searchQuery && (
               <button
@@ -2263,61 +2337,312 @@ export default function TasksPanel({
             )}
           </div>
 
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value as TaskPriorityFilter)}
-            aria-label="Filter by priority"
-            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
-          >
-            <option value="all">Priority: All</option>
-            <option value="urgent">Urgent ({contextCounts.urgent})</option>
-            <option value="high">High ({contextCounts.high})</option>
-            <option value="medium">Medium ({contextCounts.medium})</option>
-            <option value="low">Low ({contextCounts.low})</option>
-          </select>
+          {/* Compact Scope Switcher (My Tasks | All) */}
+          <div className="inline-flex items-center rounded-xl border border-zinc-200/80 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-950/70">
+            {[
+              { id: "assigned-me" as const, label: "My Tasks", count: workspaceCounts.assignedMe },
+              { id: "all" as const, label: "All", count: workspaceCounts.total },
+            ].map((item) => {
+              const active = scopeFilter === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setScopeFilter(item.id)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                    active
+                      ? "bg-white text-zinc-950 shadow-xs dark:bg-zinc-800 dark:text-white"
+                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  <span className="text-[10px] opacity-70 tabular-nums">{item.count}</span>
+                </button>
+              );
+            })}
+          </div>
 
-          <select
-            value={dueFilter}
-            onChange={(e) => setDueFilter(e.target.value as TaskDueFilter)}
-            aria-label="Filter by due date"
-            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+          {/* View Mode Switcher */}
+          <div
+            role="tablist"
+            aria-label="Task view mode"
+            onKeyDown={handleViewTabKeyDown}
+            className="inline-flex items-center rounded-xl border border-zinc-200/80 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-950/70"
           >
-            <option value="all">Due: Any</option>
-            <option value="overdue">Overdue ({contextCounts.overdue})</option>
-            <option value="today">Due Today ({contextCounts.today})</option>
-            <option value="week">This Week ({contextCounts.week})</option>
-            <option value="none">No Due Date ({contextCounts.noDue})</option>
-          </select>
+            {(
+              [
+                {
+                  id: "list" as const,
+                  label: "List",
+                  icon: "M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5",
+                },
+                {
+                  id: "board" as const,
+                  label: "Board",
+                  icon: "M9 4.5v15m6-15v15m-10.875 0h15.75c.621 0 1.125-.504 1.125-1.125V5.625c0-.621-.504-1.125-1.125-1.125H4.125C3.504 4.5 3 5.004 3 5.625v12.75c0 .621.504 1.125 1.125 1.125z",
+                },
+                {
+                  id: "calendar" as const,
+                  label: "Cal",
+                  icon: "M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5",
+                },
+              ] as const
+            ).map((v) => {
+              const active = viewMode === v.id;
+              return (
+                <button
+                  key={v.id}
+                  id={`tasks-view-tab-${v.id}`}
+                  ref={(el) => {
+                    viewTabRefs.current[v.id] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-controls="tasks-view-tabpanel"
+                  tabIndex={active ? 0 : -1}
+                  onClick={() => setViewMode(v.id)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                    active
+                      ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-white"
+                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <svg
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={1.75}
+                    aria-hidden
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" d={v.icon} />
+                  </svg>
+                  <span className="hidden sm:inline">{v.label}</span>
+                </button>
+              );
+            })}
+          </div>
 
-          <select
-            value={deptFilter}
-            onChange={(e) => setDeptFilter(e.target.value)}
-            aria-label="Filter by department"
-            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
-          >
-            {DEPTS.map((d) => (
-              <option key={d.v} value={d.v}>
-                {d.l}
-              </option>
-            ))}
-          </select>
+          {/* Filters Popover Trigger (Priority, Due, Department, Sort, Created by Me, Group by Project) */}
+          <div ref={filtersPopoverRef} className="relative">
+            <button
+              type="button"
+              aria-expanded={filtersPopoverOpen}
+              aria-haspopup="dialog"
+              onClick={() => setFiltersPopoverOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                filtersPopoverOpen || extraFilterCount > 0
+                  ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+              }`}
+            >
+              <svg
+                className="h-3.5 w-3.5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1.85}
+                aria-hidden
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M10.5 6h9.75M10.5 6a1.5 1.5 0 11-3 0m3 0a1.5 1.5 0 10-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-9.75 0h9.75"
+                />
+              </svg>
+              <span>Filters</span>
+              {extraFilterCount > 0 && (
+                <span className="rounded-full bg-red-600 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                  {extraFilterCount}
+                </span>
+              )}
+            </button>
 
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as TaskSortOption)}
-            aria-label="Sort tasks"
-            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            {filtersPopoverOpen && (
+              <div
+                role="dialog"
+                aria-label="Task filters and display options"
+                className="absolute right-0 top-full z-30 mt-2 w-72 space-y-3 rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Filters &amp; Sort
+                  </span>
+                  {extraFilterCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPriorityFilter("all");
+                        setDueFilter("all");
+                        setDeptFilter("all");
+                        if (scopeFilter === "created-me") setScopeFilter("all");
+                        setSortBy("smart");
+                      }}
+                      className="text-[11px] font-semibold text-red-600 hover:underline dark:text-red-400 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <select
+                    value={priorityFilter}
+                    onChange={(e) => setPriorityFilter(e.target.value as TaskPriorityFilter)}
+                    aria-label="Filter by priority"
+                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50/70 px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                  >
+                    <option value="all">Priority: All</option>
+                    <option value="urgent">Urgent ({contextCounts.urgent})</option>
+                    <option value="high">High ({contextCounts.high})</option>
+                    <option value="medium">Medium ({contextCounts.medium})</option>
+                    <option value="low">Low ({contextCounts.low})</option>
+                  </select>
+
+                  <select
+                    value={dueFilter}
+                    onChange={(e) => setDueFilter(e.target.value as TaskDueFilter)}
+                    aria-label="Filter by due date"
+                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50/70 px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                  >
+                    <option value="all">Due: Any</option>
+                    <option value="overdue">Overdue ({contextCounts.overdue})</option>
+                    <option value="today">Due Today ({contextCounts.today})</option>
+                    <option value="week">This Week ({contextCounts.week})</option>
+                    <option value="none">No Due Date ({contextCounts.noDue})</option>
+                  </select>
+
+                  <select
+                    value={deptFilter}
+                    onChange={(e) => setDeptFilter(e.target.value)}
+                    aria-label="Filter by department"
+                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50/70 px-2.5 py-1.5 text-xs font-medium text-zinc-700 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                  >
+                    {DEPTS.map((d) => (
+                      <option key={d.v} value={d.v}>
+                        {d.l}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as TaskSortOption)}
+                    aria-label="Sort tasks"
+                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50/70 px-2.5 py-1.5 text-xs font-semibold text-zinc-800 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  >
+                    <option value="smart">Sort: Smart Priority &amp; Due</option>
+                    <option value="due">Sort: Due Date (Soonest)</option>
+                    <option value="updated">Sort: Recently Updated</option>
+                    <option value="project">Sort: Project Name (A–Z)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5 border-t border-zinc-100 pt-2.5 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    aria-pressed={scopeFilter === "created-me"}
+                    onClick={() =>
+                      setScopeFilter(scopeFilter === "created-me" ? "all" : "created-me")
+                    }
+                    className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      scopeFilter === "created-me"
+                        ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-300"
+                        : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-200"
+                    }`}
+                  >
+                    <span>Created by Me</span>
+                    <span className="tabular-nums opacity-75">{workspaceCounts.createdMe}</span>
+                  </button>
+
+                  {viewMode === "list" && (
+                    <button
+                      type="button"
+                      aria-pressed={groupByProject}
+                      onClick={() => setGroupByProject(!groupByProject)}
+                      className={`flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                        groupByProject
+                          ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-200 dark:bg-zinc-100 dark:text-zinc-900"
+                          : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-200"
+                      }`}
+                    >
+                      <span>Group by Project</span>
+                      <span className="text-[10px] uppercase">{groupByProject ? "On" : "Off"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => openCreateModal()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-red-700 active:scale-[0.98] cursor-pointer"
           >
-            <option value="smart">Sort: Smart Priority &amp; Due</option>
-            <option value="due">Sort: Due Date (Soonest)</option>
-            <option value="updated">Sort: Recently Updated</option>
-            <option value="project">Sort: Project Name (A–Z)</option>
-          </select>
+            <svg
+              className="h-3.5 w-3.5"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2.2}
+              aria-hidden
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+            </svg>
+            <span>New Task</span>
+          </button>
+        </div>
+
+        {/* Row 2: Slim Single-Line Status Pills (Active | Assigned | In Progress | AM Edit | Review by Sherif | Archive) */}
+        <div className="flex items-center gap-1.5 overflow-x-auto border-t border-zinc-100 pt-2.5 [scrollbar-width:none] dark:border-zinc-800/80">
+          {STATUS_OPTIONS.map((opt) => {
+            const active = statusFilter === opt.id;
+            const count =
+              opt.id === "all"
+                ? Math.max(0, contextCounts.total - contextCounts.completed)
+                : opt.id === "assigned"
+                  ? contextCounts.todo
+                  : opt.id === "in-progress"
+                    ? contextCounts.inProgress
+                    : opt.id === "edit"
+                      ? contextCounts.amEdit
+                      : opt.id === "pending-approval"
+                        ? contextCounts.inReview
+                        : contextCounts.completed;
+
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setStatusFilter(opt.id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                  active
+                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900"
+                    : "border-zinc-200/80 bg-zinc-50/70 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-800/50 dark:text-zinc-300 dark:hover:border-zinc-700"
+                }`}
+              >
+                {opt.dot && <span className={`h-1.5 w-1.5 rounded-full ${opt.dot}`} aria-hidden />}
+                <span>{opt.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                    active
+                      ? "bg-white/20 text-current dark:bg-zinc-900/15"
+                      : "bg-zinc-200/70 text-zinc-500 dark:bg-zinc-700/80 dark:text-zinc-300"
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {/* Active Filter Summary Chips + Clear All */}
         {activeFilterCount > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-2.5 text-[11px] dark:border-zinc-800/80">
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-2 text-[11px] dark:border-zinc-800/80">
             <span className="font-medium text-zinc-400">Active filters:</span>
 
             {projectFilter !== ALL_PROJECTS_ID && (
@@ -2433,24 +2758,47 @@ export default function TasksPanel({
         )}
       </div>
 
-      {/* ── 4. Main Workspace Body: Board / Calendar / List ── */}
+      {/* ── 4. Main Workspace Body: Board / Calendar / List + Completed Archive ── */}
       <div
         id="tasks-view-tabpanel"
         role="tabpanel"
         aria-labelledby={`tasks-view-tab-${viewMode}`}
       >
       {viewMode === "board" ? (
-        <TaskBoardView
-          tasks={filteredTasks}
-          projects={projects}
-          canManageTask={canManageTask}
-          resolveAssigneeDisplay={resolveAssigneeDisplay}
-          unreadChatByTaskId={unreadChats.byTaskId}
-          onSelectTask={(t) => setActiveTask(t)}
-          onStartTask={startTask}
-          onSubmitApproval={submitApproval}
-          onUndoSubmission={undoSubmission}
-        />
+        isArchiveOnlyView ? (
+          archivedFilteredTasks.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-zinc-200/80 bg-white p-10 text-center shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+              <p className="text-sm font-semibold text-zinc-800 dark:text-zinc-100">
+                No completed tasks in Archive
+              </p>
+              <button
+                type="button"
+                onClick={() => setStatusFilter("all")}
+                className="mt-3 rounded-xl border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 cursor-pointer"
+              >
+                Back to Active Board
+              </button>
+            </div>
+          ) : (
+            renderCompletedArchiveSection(archivedFilteredTasks, { alwaysExpanded: true })
+          )
+        ) : (
+          <div className="space-y-4">
+            <TaskBoardView
+              tasks={activeFilteredTasks}
+              projects={projects}
+              hideCompletedColumn
+              canManageTask={canManageTask}
+              resolveAssigneeDisplay={resolveAssigneeDisplay}
+              unreadChatByTaskId={unreadChats.byTaskId}
+              onSelectTask={(t) => setActiveTask(t)}
+              onStartTask={startTask}
+              onSubmitApproval={submitApproval}
+              onUndoSubmission={undoSubmission}
+            />
+            {renderCompletedArchiveSection(archivedFilteredTasks)}
+          </div>
+        )
       ) : viewMode === "calendar" ? (
         <div className="space-y-4">
           <TasksCalendar
@@ -2458,40 +2806,112 @@ export default function TasksPanel({
             selectedDate={selectedDate}
             onSelectDate={(d) => setSelectedDate(d)}
           />
-          <div className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="flex items-center justify-between border-b border-zinc-200/80 px-5 py-3 dark:border-zinc-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                {selectedDate
-                  ? `Tasks on ${selectedDate.toLocaleDateString("en-US", {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })}`
-                  : "Scheduled Tasks"}
-              </h3>
-              <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-semibold text-zinc-600 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
-                {filteredTasks.length}
-              </span>
-            </div>
-            {filteredTasks.length === 0 ? (
-              <p className="py-10 text-center text-xs text-zinc-400 dark:text-zinc-500">
-                No tasks scheduled for this selection.
-              </p>
-            ) : (
-              <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {filteredTasks.map((t) => renderTaskRow(t, true))}
+          {isArchiveOnlyView ? (
+            archivedFilteredTasks.length === 0 ? (
+              <div className="rounded-2xl border border-zinc-200/80 bg-white py-10 text-center text-xs text-zinc-400 shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900 dark:text-zinc-500">
+                No completed tasks scheduled for this selection.
               </div>
-            )}
-          </div>
+            ) : (
+              renderCompletedArchiveSection(archivedFilteredTasks, { alwaysExpanded: true })
+            )
+          ) : (
+            <>
+              <div className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+                <div className="flex items-center justify-between border-b border-zinc-200/80 px-5 py-3 dark:border-zinc-800">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    {selectedDate
+                      ? `Active Tasks on ${selectedDate.toLocaleDateString("en-US", {
+                          month: "short",
+                          day: "numeric",
+                          year: "numeric",
+                        })}`
+                      : "Active Scheduled Tasks"}
+                  </h3>
+                  <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-semibold text-zinc-600 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
+                    {activeFilteredTasks.length}
+                  </span>
+                </div>
+                {activeFilteredTasks.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-zinc-400 dark:text-zinc-500">
+                    {archivedFilteredTasks.length > 0
+                      ? `All caught up · ${archivedFilteredTasks.length} completed task${archivedFilteredTasks.length === 1 ? "" : "s"} in Archive below.`
+                      : "No active tasks scheduled for this selection."}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                    {activeFilteredTasks.map((t) => renderTaskRow(t, true))}
+                  </div>
+                )}
+              </div>
+              {renderCompletedArchiveSection(archivedFilteredTasks, {
+                title: selectedDate ? "Completed on this day" : "Completed Archive",
+              })}
+            </>
+          )}
         </div>
       ) : (
-        /* List View (Grouped by Project OR Flat Studio List) */
+        /* List View (Grouped by Project OR Flat Studio List + Collapsible Completed Archive) */
         <div className="space-y-4">
-          {filteredTasks.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-zinc-200/85 bg-white p-12 text-center shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-100 text-zinc-400 dark:bg-zinc-800">
+          {isArchiveOnlyView ? (
+            archivedFilteredTasks.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-zinc-200/80 bg-white p-10 text-center shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">
+                  No completed tasks match your filters
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("all")}
+                  className="mt-3 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
+                >
+                  Back to Active Tasks
+                </button>
+              </div>
+            ) : (
+              renderCompletedArchiveSection(archivedFilteredTasks, { alwaysExpanded: true })
+            )
+          ) : activeFilteredTasks.length === 0 && archivedFilteredTasks.length > 0 ? (
+            <>
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-8 text-center shadow-xs dark:border-emerald-900/50 dark:bg-emerald-950/20">
+                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400">
+                  <svg
+                    className="h-5 w-5"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2}
+                    aria-hidden
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                    />
+                  </svg>
+                </span>
+                <h3 className="mt-2.5 text-sm font-bold text-zinc-900 dark:text-white">
+                  All caught up
+                </h3>
+                <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">
+                  {archivedFilteredTasks.length} completed task
+                  {archivedFilteredTasks.length === 1 ? "" : "s"} in Archive below.
+                </p>
+                {!archiveExpanded && (
+                  <button
+                    type="button"
+                    onClick={() => setArchiveExpanded(true)}
+                    className="mt-3 rounded-xl border border-emerald-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-50 dark:border-emerald-800 dark:bg-zinc-900 dark:text-emerald-300 cursor-pointer"
+                  >
+                    Show Completed Archive ({archivedFilteredTasks.length})
+                  </button>
+                )}
+              </div>
+              {renderCompletedArchiveSection(archivedFilteredTasks)}
+            </>
+          ) : activeFilteredTasks.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-zinc-200/80 bg-white p-10 text-center shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-zinc-100 text-zinc-400 dark:bg-zinc-800">
                 <svg
-                  className="h-6 w-6"
+                  className="h-5 w-5"
                   fill="none"
                   viewBox="0 0 24 24"
                   stroke="currentColor"
@@ -2522,144 +2942,180 @@ export default function TasksPanel({
               )}
             </div>
           ) : groupByProject ? (
-            projectGroups.map((group) => {
-              const isCollapsed = Boolean(collapsedGroups[group.projectId]);
-              return (
-                <section
-                  key={group.projectId}
-                  className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
-                >
-                  {/* Collapsible Project Group Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 bg-zinc-50/70 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/70">
-                    <button
-                      type="button"
-                      aria-expanded={!isCollapsed}
-                      onClick={() =>
-                        setCollapsedGroups((prev) => ({
-                          ...prev,
-                          [group.projectId]: !prev[group.projectId],
-                        }))
-                      }
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
-                    >
-                      <svg
-                        className={`h-4 w-4 shrink-0 text-zinc-400 transition-transform duration-150 ${
-                          isCollapsed ? "-rotate-90" : ""
-                        }`}
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2}
-                        aria-hidden
+            <>
+              {projectGroups.map((group) => {
+                const isCollapsed = Boolean(collapsedGroups[group.projectId]);
+                const projSummary = projectSummaries.find((p) => p.id === group.projectId);
+                const progressRate = projSummary?.completionRate ?? group.completionRate;
+                const progressDone = projSummary?.completedCount ?? group.completedCount;
+                const progressTotal = projSummary?.totalCount ?? group.totalCount;
+                return (
+                  <section
+                    key={group.projectId}
+                    className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900"
+                  >
+                    {/* Collapsible Project Group Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70">
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
+                        onClick={() =>
+                          setCollapsedGroups((prev) => ({
+                            ...prev,
+                            [group.projectId]: !prev[group.projectId],
+                          }))
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
                       >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M19.5 8.25l-7.5 7.5-7.5-7.5"
-                        />
-                      </svg>
-                      <span
-                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${group.accent.dot}`}
-                        aria-hidden
-                      />
-                      <span
-                        dir="auto"
-                        className="truncate text-sm font-bold text-zinc-900 dark:text-white"
-                      >
-                        {group.projectName}
-                      </span>
-                      <span className="shrink-0 rounded-full bg-zinc-200/80 px-2 py-0.5 text-[11px] font-semibold text-zinc-700 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
-                        {group.openCount} open · {group.totalCount}
-                      </span>
-                      {group.overdueCount > 0 && (
-                        <span className="shrink-0 rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700 tabular-nums dark:bg-red-950/60 dark:text-red-300">
-                          {group.overdueCount} overdue
-                        </span>
-                      )}
-                    </button>
-
-                    <div className="flex items-center gap-3">
-                      {/* Per-Project Progress Bar */}
-                      <div
-                        className="hidden items-center gap-2 sm:flex"
-                        title={`${group.completedCount} of ${group.totalCount} completed`}
-                      >
-                        <div className="h-1.5 w-20 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${
-                              group.completionRate === 100
-                                ? "bg-emerald-500"
-                                : group.accent.bar
-                            }`}
-                            style={{ width: `${group.completionRate}%` }}
-                          />
-                        </div>
-                        <span className="w-8 text-right text-[11px] font-semibold text-zinc-500 tabular-nums dark:text-zinc-400">
-                          {group.completionRate}%
-                        </span>
-                      </div>
-
-                      {!group.isGeneral && (
-                        <button
-                          type="button"
-                          onClick={() => openProjectChatById(group.projectId)}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1 text-xs font-semibold text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-red-800 dark:hover:bg-red-950/40 cursor-pointer"
+                        <svg
+                          className={`h-4 w-4 shrink-0 text-zinc-400 transition-transform duration-150 ${
+                            isCollapsed ? "-rotate-90" : ""
+                          }`}
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          strokeWidth={2}
+                          aria-hidden
                         >
-                          <svg
-                            className="h-3.5 w-3.5"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                            strokeWidth={1.75}
-                            aria-hidden
-                          >
-                            <path
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z"
-                            />
-                          </svg>
-                          <span>Chat</span>
-                          {group.projectChatUnreadCount > 0 && (
-                            <span className="rounded-full bg-red-600 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
-                              {group.projectChatUnreadCount}
-                            </span>
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="M19.5 8.25l-7.5 7.5-7.5-7.5"
+                          />
+                        </svg>
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${group.accent.dot}`}
+                          aria-hidden
+                        />
+                        <span
+                          dir="auto"
+                          className="truncate text-sm font-bold text-zinc-900 dark:text-white"
+                        >
+                          {group.projectName}
+                        </span>
+                        <span className="shrink-0 rounded-full bg-zinc-200/80 px-2 py-0.5 text-[11px] font-semibold text-zinc-700 tabular-nums dark:bg-zinc-800 dark:text-zinc-300">
+                          {group.tasks.length} active
+                        </span>
+                        {group.overdueCount > 0 && (
+                          <span className="shrink-0 rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700 tabular-nums dark:bg-red-950/60 dark:text-red-300">
+                            {group.overdueCount} overdue
+                          </span>
+                        )}
+                      </button>
 
-                  {!isCollapsed && (
-                    <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                      {group.tasks.map((task) => renderTaskRow(task, false))}
+                      <div className="flex items-center gap-2.5">
+                        {/* Per-Project Progress Bar (reflects full project completion including archived) */}
+                        <div
+                          className="hidden items-center gap-2 sm:flex"
+                          title={`${progressDone} of ${progressTotal} completed`}
+                        >
+                          <div className="h-1.5 w-16 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${
+                                progressRate === 100
+                                  ? "bg-emerald-500"
+                                  : group.accent.bar
+                              }`}
+                              style={{ width: `${progressRate}%` }}
+                            />
+                          </div>
+                          <span className="w-8 text-right text-[11px] font-semibold text-zinc-500 tabular-nums dark:text-zinc-400">
+                            {progressRate}%
+                          </span>
+                        </div>
+
+                        {!group.isGeneral && onOpenProjectVault && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenProjectVault(group.projectId)}
+                            className="inline-flex items-center gap-1 rounded-xl border border-sky-200/90 bg-sky-50/80 px-2.5 py-1 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/70 cursor-pointer"
+                            title={`Open Client Data Vault for ${group.projectName}`}
+                          >
+                            <svg
+                              className="h-3.5 w-3.5"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              strokeWidth={1.75}
+                              aria-hidden
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+                              />
+                            </svg>
+                            <span>Client Data</span>
+                          </button>
+                        )}
+
+                        {!group.isGeneral && (
+                          <button
+                            type="button"
+                            onClick={() => openProjectChatById(group.projectId)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-1 text-xs font-semibold text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-red-800 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <svg
+                              className="h-3.5 w-3.5"
+                              fill="none"
+                              viewBox="0 0 24 24"
+                              stroke="currentColor"
+                              strokeWidth={1.75}
+                              aria-hidden
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z"
+                              />
+                            </svg>
+                            <span>Chat</span>
+                            {group.projectChatUnreadCount > 0 && (
+                              <span className="rounded-full bg-red-600 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                                {group.projectChatUnreadCount}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </section>
-              );
-            })
+
+                    {!isCollapsed && (
+                      <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                        {group.tasks.map((task) => renderTaskRow(task, false))}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+              {renderCompletedArchiveSection(archivedFilteredTasks)}
+            </>
           ) : (
-            /* Flat Studio List View */
-            <div className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="flex items-center justify-between border-b border-zinc-200/80 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70">
-                <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300 tabular-nums">
-                  Showing {filteredTasks.length} task{filteredTasks.length === 1 ? "" : "s"}
-                </span>
-                <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                  Sorted by{" "}
-                  {sortBy === "smart"
-                    ? "Smart Priority & Due"
-                    : sortBy === "due"
-                      ? "Due Date"
-                      : sortBy === "updated"
-                        ? "Recently Updated"
-                        : "Project Name"}
-                </span>
+            /* Flat Studio List View + Collapsible Completed Archive */
+            <>
+              <div className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+                <div className="flex items-center justify-between border-b border-zinc-200/80 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70">
+                  <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300 tabular-nums">
+                    Showing {activeFilteredTasks.length} active task
+                    {activeFilteredTasks.length === 1 ? "" : "s"}
+                  </span>
+                  <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                    Sorted by{" "}
+                    {sortBy === "smart"
+                      ? "Smart Priority & Due"
+                      : sortBy === "due"
+                        ? "Due Date"
+                        : sortBy === "updated"
+                          ? "Recently Updated"
+                          : "Project Name"}
+                  </span>
+                </div>
+                <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                  {activeFilteredTasks.map((task) => renderTaskRow(task, true))}
+                </div>
               </div>
-              <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {filteredTasks.map((task) => renderTaskRow(task, true))}
-              </div>
-            </div>
+              {renderCompletedArchiveSection(archivedFilteredTasks)}
+            </>
           )}
         </div>
       )}
@@ -2689,6 +3145,7 @@ export default function TasksPanel({
         onClaimTask={claimTask}
         onEditTask={openEditModal}
         onOpenProjectChat={openProjectChatById}
+        onOpenProjectVault={onOpenProjectVault}
         onNewAdminMessage={onNewAdminMessage}
         onTaskUpdated={() => void refresh()}
       />
@@ -2942,13 +3399,26 @@ export default function TasksPanel({
                   <select
                     value={formStatus}
                     onChange={(e) => setFormStatus(e.target.value)}
-                    className="brutal-input"
+                    disabled={formStatus === "pending-approval" || formStatus === "completed"}
+                    className="brutal-input disabled:cursor-not-allowed disabled:opacity-65"
                   >
-                    <option value="assigned">To Do (Assigned)</option>
+                    <option value="assigned">Assigned</option>
                     <option value="in-progress">In Progress</option>
-                    <option value="pending-approval">In Review</option>
-                    <option value="completed">Completed</option>
+                    <option value="edit">AM Edit</option>
+                    {formStatus === "pending-approval" && (
+                      <option value="pending-approval" disabled>
+                        Review by Sherif (Managed by Sherif)
+                      </option>
+                    )}
+                    {formStatus === "completed" && (
+                      <option value="completed" disabled>
+                        Completed (Approved by Sherif)
+                      </option>
+                    )}
                   </select>
+                  <p className="mt-1 text-[10px] text-zinc-400">
+                    Final approval &amp; completion is exclusively managed by Sherif.
+                  </p>
                 </div>
               )}
 
@@ -3049,11 +3519,11 @@ export default function TasksPanel({
                 </p>
               </div>
 
-              {/* Subtasks Builder */}
+              {/* Brief & Strategy Builder */}
               <div className="space-y-2.5 rounded-2xl border border-zinc-200/85 bg-zinc-50/50 p-4 dark:border-zinc-800 dark:bg-zinc-950/50">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-zinc-800 dark:text-zinc-200">
-                    Checklist &amp; Subtasks
+                    Brief &amp; Strategy
                   </label>
                   <span className="text-[11px] font-medium text-zinc-400 tabular-nums">
                     {formSubtasks.length} item{formSubtasks.length === 1 ? "" : "s"}
@@ -3061,7 +3531,9 @@ export default function TasksPanel({
                 </div>
 
                 <div className="space-y-2">
-                  {formSubtasks.map((stItem) => (
+                  {formSubtasks.map((stItem) => {
+                    const safeHref = sanitizeHttpUrl(stItem.link);
+                    return (
                     <div
                       key={stItem.id}
                       className="rounded-xl border border-zinc-200 bg-white p-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900"
@@ -3082,13 +3554,9 @@ export default function TasksPanel({
                               <LinkifiedText text={stItem.description} />
                             </div>
                           )}
-                          {stItem.link && (
+                          {safeHref && (
                             <a
-                              href={
-                                /^https?:\/\//i.test(stItem.link.trim())
-                                  ? stItem.link.trim()
-                                  : `https://${stItem.link.trim()}`
-                              }
+                              href={safeHref}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="mt-1 inline-flex items-center gap-1 text-[10px] text-sky-600 hover:underline dark:text-sky-400"
@@ -3108,7 +3576,7 @@ export default function TasksPanel({
                                 />
                               </svg>
                               <span className="truncate">
-                                {stItem.link.replace(/^https?:\/\//i, "")}
+                                {safeHref.replace(/^https?:\/\//i, "")}
                               </span>
                             </a>
                           )}
@@ -3118,7 +3586,7 @@ export default function TasksPanel({
                           onClick={() =>
                             setFormSubtasks((prev) => prev.filter((x) => x.id !== stItem.id))
                           }
-                          aria-label="Remove subtask"
+                          aria-label="Remove brief item"
                           className="shrink-0 rounded p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
                           title="Remove item"
                         >
@@ -3139,9 +3607,10 @@ export default function TasksPanel({
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                   {formSubtasks.length === 0 && (
-                    <p className="text-xs text-zinc-400">No subtasks added yet.</p>
+                    <p className="text-xs text-zinc-400">No Brief &amp; Strategy items added yet.</p>
                   )}
                 </div>
 
@@ -3150,7 +3619,7 @@ export default function TasksPanel({
                     dir="auto"
                     value={newSubtaskInput}
                     onChange={(e) => setNewSubtaskInput(e.target.value)}
-                    placeholder="+ Subtask title (required)…"
+                    placeholder="+ Brief / Strategy title (required)…"
                     className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-white"
                   />
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -3159,14 +3628,14 @@ export default function TasksPanel({
                       dir="auto"
                       value={newSubtaskDesc}
                       onChange={(e) => setNewSubtaskDesc(e.target.value)}
-                      placeholder="Description / criteria (optional)…"
+                      placeholder="Brief details / notes (optional)…"
                       className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
                     />
                     <input
                       type="text"
                       value={newSubtaskLink}
                       onChange={(e) => setNewSubtaskLink(e.target.value)}
-                      placeholder="Link URL (figma, PR, doc, optional)…"
+                      placeholder="Reference link URL (https://..., optional)…"
                       className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[11px] text-zinc-700 placeholder:text-zinc-400 focus:border-red-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
                     />
                   </div>
@@ -3177,7 +3646,7 @@ export default function TasksPanel({
                       disabled={!newSubtaskInput.trim()}
                       className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
                     >
-                      + Add Subtask
+                      + Add Brief Item
                     </button>
                   </div>
                 </div>

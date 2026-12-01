@@ -177,7 +177,7 @@ export async function sendProjectMessage(
     createdAt: serverTimestamp(),
   }).catch(() => {});
 
-  // 3. Notify Super Admin & Account Manager (ops_admin) via adminNotifications + Web Push
+  // 3. Notify Sherif (Super Admin) & Account Manager (ops_admin) via adminNotifications + Web Push
   await notifyAdmins(db, {
     targetRoles: ["super_admin", "ops_admin"],
     category: "chat",

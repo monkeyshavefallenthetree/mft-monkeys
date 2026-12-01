@@ -8,7 +8,6 @@ import {
   isStandalonePwa,
   isWebPushSupported,
   saveRotatedSubscription,
-  sendWebPushToWorkers,
   showBackgroundNotification,
   subscribeWorkerWebPush,
   syncWorkerWebPushIfGranted,
@@ -26,9 +25,10 @@ interface Props {
   workerName?: string;
 }
 
-const DISMISS_KEY = "mft.pwaBanner.dismissed";
+const DISMISS_KEY = "mft.pwaBanner.snoozedUntil";
+const SNOOZE_MS = 7 * 24 * 60 * 60 * 1000; // 7-day snooze
 
-export default function PwaPushBanner({ db, uid, workerName }: Props) {
+export default function PwaPushBanner({ db, uid }: Props) {
   const [mounted, setMounted] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">("default");
   const [subscribed, setSubscribed] = useState(false);
@@ -37,7 +37,6 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
   const [pushSupported, setPushSupported] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [busy, setBusy] = useState(false);
-  const [testing, setTesting] = useState(false);
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
@@ -47,7 +46,9 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
     setPushSupported(isWebPushSupported());
     setPermission(getNotificationPermission());
     try {
-      setDismissed(sessionStorage.getItem(DISMISS_KEY) === "1");
+      const rawUntil = localStorage.getItem(DISMISS_KEY);
+      const untilMs = rawUntil ? Number(rawUntil) : 0;
+      setDismissed(Number.isFinite(untilMs) && untilMs > Date.now());
     } catch {
       /* ignore */
     }
@@ -148,61 +149,10 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
     }
   }, [installPrompt, db, uid, handleEnablePush]);
 
-  const handleSendTestPush = useCallback(async () => {
-    if (!db || !uid) return;
-    setTesting(true);
-    try {
-      const subRes = await subscribeWorkerWebPush(db, uid);
-      if (!subRes.ok) {
-        setSubscribed(false);
-        toast.error("Push subscription not active", {
-          description:
-            subRes.reason === "save_failed"
-              ? "Failed to save device push token to server. Please check connection and retry."
-              : "Please re-enable notifications first.",
-        });
-        return;
-      }
-      setSubscribed(true);
-      toast.info("🔒 Lock your phone screen now! · اقفل شاشة الهاتف الآن!", {
-        description:
-          "سيصلك إشعار على شاشة القفل خلال 4 ثوانٍ... (Sending push in 4 seconds so you can lock your screen)",
-        duration: 5000,
-      });
-      const result = await sendWebPushToWorkers(db, {
-        recipientUids: [uid],
-        title: "MFT Lock Screen Alert 🔔",
-        body: `مرحبًا ${workerName || ""}! إشعارات شاشة القفل تعمل بنجاح على هاتفك حتى والموقع مغلق.`,
-        tab: "tasks",
-        tag: "mft-lock-screen-test",
-        urgent: true,
-        requireInteraction: true,
-        delayMs: 4000,
-        allowLocalFallback: true,
-      });
-      if (result.sent > 0) {
-        toast.success("Lock screen push delivered ✓", {
-          description: `Delivered to ${result.sent} active device endpoint${result.sent === 1 ? "" : "s"}.`,
-        });
-      } else {
-        setSubscribed(false);
-        toast.error("Test push failed to deliver", {
-          description:
-            "Your browser endpoint may have expired. Tap Enable Notifications to register this device again.",
-          duration: 8000,
-        });
-      }
-    } catch {
-      toast.error("Could not send test push");
-    } finally {
-      setTesting(false);
-    }
-  }, [db, uid, workerName]);
-
   const dismiss = () => {
     setDismissed(true);
     try {
-      sessionStorage.setItem(DISMISS_KEY, "1");
+      localStorage.setItem(DISMISS_KEY, String(Date.now() + SNOOZE_MS));
     } catch {
       /* ignore */
     }
@@ -215,96 +165,39 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
   const needsPushEnable = pushSupported && (permission !== "granted" || !subscribed);
   const canInstallChrome = Boolean(installPrompt) && !standalone;
 
-  // When already subscribed & no install prompt needed, show a compact status bar with lock-screen test
+  // Already active & installed — stay completely silent (Push Settings + 4s test live inside Notification Bell)
   if (!needsIosInstall && !needsPushEnable && !canInstallChrome) {
-    return (
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs">
-        <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
-          <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-          <span className="font-semibold">
-            Background &amp; Lock Screen Push Active · إشعارات شاشة القفل مفعّلة
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => void handleSendTestPush()}
-          disabled={testing}
-          className="rounded-lg border border-emerald-500/40 bg-white/80 dark:bg-zinc-900/80 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
-        >
-          {testing ? "🔒 Lock screen now (4s)…" : "🔔 Test Lock Screen (4s) · تجربة شاشة القفل"}
-        </button>
-      </div>
-    );
+    return null;
   }
 
   if (dismissed) return null;
 
   return (
-    <div className="mb-4 rounded-xl border-2 border-red-600/80 bg-gradient-to-r from-red-600/10 via-amber-500/5 to-transparent p-3.5 sm:p-4 shadow-sm">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-red-600 text-xs font-bold text-white">
-              🔔
-            </span>
-            <p className="text-sm font-bold text-[var(--mft-text)]">
+    <div className="mft-compact-strip border-amber-300/80 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0 flex-1 flex items-center gap-2.5">
+          <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-xs">
+            🔔
+          </span>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
               {needsIosInstall
-                ? "Install MFT App for Background Notifications · ثبّت التطبيق لتفعيل الإشعارات في الخلفية"
+                ? "Install MFT App on Home Screen for background alerts (Safari → Share ↑ → Add to Home Screen)"
                 : isDenied
-                  ? "Notifications Blocked in Browser Settings · الإشعارات محظورة من إعدادات المتصفح"
-                  : "Enable Background Mobile Notifications · تفعيل الإشعارات في الخلفية"}
+                  ? "Notifications are blocked — allow them in browser settings for shift & task alerts."
+                  : "Enable mobile & desktop notifications for 2h check-in, tasks, and HR alerts."}
             </p>
           </div>
-
-          {needsIosInstall ? (
-            <div className="space-y-1 text-xs text-[var(--mft-muted)]">
-              <p dir="rtl" className="font-medium text-[var(--mft-text)]">
-                📲 على الآيفون (Safari): اضغط على زر المشاركة{" "}
-                <span className="inline-block rounded border border-current px-1.5 py-0.5 font-mono text-[11px]">
-                  Share ↑
-                </span>{" "}
-                بالأسفل ثم اختر{" "}
-                <strong className="text-red-600 dark:text-red-400">
-                  Add to Home Screen (إضافة إلى الشاشة الرئيسية)
-                </strong>{" "}
-                لتصلك جميع الإشعارات في الخلفية حتى والهاتف مغلق.
-              </p>
-              <p>
-                On iPhone/iPad Safari (iOS 16.4+), tap <strong>Share ↑</strong> →{" "}
-                <strong>&ldquo;Add to Home Screen&rdquo;</strong>, then open MFT from your Home Screen and tap Enable Notifications.
-              </p>
-            </div>
-          ) : isDenied ? (
-            <div className="space-y-1 text-xs text-[var(--mft-muted)]">
-              <p dir="rtl" className="font-medium text-[var(--mft-text)]">
-                {ios
-                  ? "على الآيفون: افتح الإعدادات (Settings) ← الإشعارات (Notifications) ← MFT Worker ← فعّل السماح بالإشعارات (Allow Notifications) ثم أعد تحميل التطبيق."
-                  : "على أندرويد / Chrome: اضغط على أيقونة القفل أو الإعدادات بجانب رابط الموقع ← الأذونات (Permissions) ← الإشعارات (Notifications) ← سماح (Allow) ثم أعد التحميل."}
-              </p>
-              <p>
-                {ios
-                  ? "iPhone: Settings → Notifications → MFT Worker → Allow Notifications, then reopen the app."
-                  : "Android Chrome: Tap the site settings icon in the address bar → Permissions → Notifications → Allow."}
-              </p>
-            </div>
-          ) : (
-            <p className="text-xs text-[var(--mft-muted)]">
-              Get persistent alerts for shift reminders, auto clock-out, new tasks, chat messages, and HR approvals even when Chrome/Safari is closed or your phone is locked.
-              <span className="block mt-0.5 font-medium text-[var(--mft-text)]" dir="rtl">
-                استقبل تنبيهات الشيفت والانصراف التلقائي والمهام والرسائل فورًا على هاتفك وتبقى على الشاشة حتى والموقع مغلق.
-              </span>
-            </p>
-          )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {canInstallChrome && (
             <button
               type="button"
               onClick={() => void handleInstallClick()}
-              className="rounded-lg bg-zinc-900 dark:bg-white px-3.5 py-2 text-xs font-bold text-white dark:text-zinc-900 hover:opacity-90 cursor-pointer"
+              className="rounded-lg bg-zinc-900 dark:bg-white px-2.5 py-1 text-[11px] font-semibold text-white dark:text-zinc-900 hover:opacity-90 cursor-pointer"
             >
-              📲 Install App · تثبيت التطبيق
+              Install App
             </button>
           )}
           {needsPushEnable && !isDenied && (
@@ -312,16 +205,17 @@ export default function PwaPushBanner({ db, uid, workerName }: Props) {
               type="button"
               onClick={() => void handleEnablePush()}
               disabled={busy}
-              className="rounded-lg bg-red-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:bg-red-700 disabled:opacity-60 cursor-pointer"
+              className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-red-700 disabled:opacity-60 cursor-pointer"
             >
-              {busy ? "Enabling…" : "🔔 Enable Notifications · تفعيل الإشعارات"}
+              {busy ? "Enabling…" : "Enable Push"}
             </button>
           )}
           <button
             type="button"
             onClick={dismiss}
-            className="rounded-lg px-2 py-1.5 text-xs text-[var(--mft-muted)] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
-            aria-label="Dismiss"
+            className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-500 hover:bg-black/5 hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-zinc-100 cursor-pointer"
+            title="Snooze for 7 days"
+            aria-label="Snooze notification banner for 7 days"
           >
             ✕
           </button>

@@ -8,18 +8,43 @@
 
 import type { WorkerAiContext } from "./workerAiContext";
 import { isArabicText, type WorkerAiAction } from "./workerAiGuard";
-import type { WorkerCreateTaskDraft } from "./workerAiTypes";
+import type { WorkerAiDraft, WorkerVoiceDialect } from "./workerAiTypes";
 import {
   isWorkerTaskCreationIntent,
   parseWorkerTaskDraftsFromPrompt,
 } from "./workerAiTaskParser";
+import {
+  detectEgyptianArabicCue,
+  parseCreateExceptionDraft,
+  parsePersonalReportDraft,
+  parseUpdateOwnTaskStatusDraft,
+} from "./workerAiIntentParser";
 
 export interface WorkerLocalReply {
   reply: string;
   actions: WorkerAiAction[];
-  draft?: WorkerCreateTaskDraft | null;
-  drafts?: WorkerCreateTaskDraft[];
+  draft?: WorkerAiDraft | null;
+  drafts?: WorkerAiDraft[];
 }
+
+const REQUEST_TYPE_LABELS: Record<string, { en: string; ar: string }> = {
+  overtime: { en: "Overtime", ar: "وقت إضافي (Overtime)" },
+  advance_late: { en: "Late Permission", ar: "إذن تأخير مسبق" },
+  early_permission: { en: "Early Leave Permission", ar: "إذن انصراف مبكر" },
+  late: { en: "Late Arrival Excuse", ar: "عذر تأخير" },
+  annual_leave: { en: "Annual Leave", ar: "إجازة سنوية" },
+  unpaid_leave: { en: "Unpaid Leave", ar: "إجازة بدون مرتب" },
+  sick_leave: { en: "Sick Leave", ar: "إجازة مرضية" },
+  emergency_leave: { en: "Emergency Leave", ar: "إجازة عارضة" },
+  advance_request: { en: "Salary Advance", ar: "سلفة" },
+};
+
+const REPORT_TYPE_LABELS: Record<string, { en: string; ar: string }> = {
+  shifts_hours: { en: "Shifts & Hours Report", ar: "تقرير الشيفتات والساعات" },
+  my_tasks: { en: "My Tasks Report", ar: "تقرير مهامي" },
+  leave_and_requests: { en: "Leave, Permissions & Requests Report", ar: "تقرير الإجازات والأذونات والطلبات" },
+  full_summary: { en: "Personal Activity Summary", ar: "التقرير الشخصي الشامل" },
+};
 
 function fmtMinutes(mins: number, ar: boolean): string {
   const safe = Math.max(0, Math.round(mins));
@@ -38,11 +63,101 @@ function fmtMinutes(mins: number, ar: boolean): string {
 export function generateWorkerLocalReply(
   message: string,
   ctx: WorkerAiContext,
+  opts?: { dialect?: WorkerVoiceDialect; voiceMode?: boolean },
 ): WorkerLocalReply {
   const text = String(message || "").trim();
-  const ar = isArabicText(text);
+  const ar = isArabicText(text) || (!/[a-zA-Z]/.test(text) && opts?.dialect !== "en-US");
+  const egy = ar && (opts?.dialect === "ar-EG" || detectEgyptianArabicCue(text));
 
-  // 0. Prompt-to-Task creation draft (English, Arabic, Franco-Arabic — strictly self-assigned, status="assigned")
+  // 0a. Personal Report Card (strictly self-only CSV + Print/PDF)
+  const reportDraft = parsePersonalReportDraft(text);
+  if (reportDraft) {
+    const lbl = REPORT_TYPE_LABELS[reportDraft.reportType] ?? REPORT_TYPE_LABELS.full_summary!;
+    const periodAr =
+      reportDraft.period === "cycle"
+        ? "دورة المرتب الحالية"
+        : reportDraft.period === "month"
+          ? "آخر ٣٠ يوم"
+          : "آخر ٧ أيام";
+    const periodEn =
+      reportDraft.period === "cycle"
+        ? "current payroll cycle"
+        : reportDraft.period === "month"
+          ? "last 30 days"
+          : "last 7 days";
+    const reply = egy
+      ? `حاضر! جهّزتلك **${lbl.ar}** (${periodAr}) في البطاقة اللي تحت — تقدر تراجعه وتنزّله **CSV** أو **PDF** بضغطة واحدة.`
+      : ar
+        ? `تم تجهيز **${lbl.ar}** (${periodAr}) في البطاقة أدناه — يمكنك المعاينة أو التصدير بصيغة **CSV** أو **PDF**.`
+        : `I prepared your personal **${lbl.en}** (${periodEn}) below. Review your summary and export **CSV** or **Print / PDF** with one click.`;
+    return {
+      reply,
+      actions: [{ type: "switch_tab", tab: "time", label: ar ? "ساعات الشيفت" : "My Shift & Hours" }],
+      draft: reportDraft,
+      drafts: [reportDraft],
+    };
+  }
+
+  // 0b. Update Own Task Status (strictly "in-progress" or "edit" [AM Edit] — NEVER "completed")
+  const statusDraft = parseUpdateOwnTaskStatusDraft(text, ctx.tasks.items);
+  if (statusDraft) {
+    const isSubmit = statusDraft.nextStatus === "edit";
+    const reply = egy
+      ? isSubmit
+        ? `تمام! جهّزتلك بطاقة تسليم مهمة **${statusDraft.taskTitle}** لمرحلة **AM Edit** — اضغط **تأكيد التسليم** تحت علشان تروح للأكونت مانجر للمراجعة قبل العرض على شريف.`
+        : `تمام! جهّزتلك بطاقة بدء الشغل على مهمة **${statusDraft.taskTitle}** — اضغط **تأكيد البدء** تحت علشان تتحول لـ In Progress.`
+      : ar
+        ? isSubmit
+          ? `تم تجهيز بطاقة تسليم المهمة **${statusDraft.taskTitle}** إلى **AM Edit** — اضغط زر التأكيد أدناه لإرسالها للأكونت مانجر قبل مراجعة شريف.`
+          : `تم تجهيز بطاقة بدء المهمة **${statusDraft.taskTitle}** — اضغط زر التأكيد أدناه لتحويلها إلى In Progress.`
+        : isSubmit
+          ? `Ready to submit **${statusDraft.taskTitle}** to **AM Edit**. Click **Submit to AM Edit** on the card below to notify your Account Manager.`
+          : `Ready to start **${statusDraft.taskTitle}** (In Progress). Click **Start Task** on the card below to confirm.`;
+    return {
+      reply,
+      actions: [
+        { type: "open_task", taskId: statusDraft.taskId, label: statusDraft.taskTitle.slice(0, 32) },
+      ],
+      draft: statusDraft,
+      drafts: [statusDraft],
+    };
+  }
+
+  // 0c. Create Pending Exception / Overtime / Leave Request (routes external_mission to GPS/photo modal)
+  const excResult = parseCreateExceptionDraft(text, ctx.todayCairoYmd);
+  if (excResult?.kind === "external_mission_modal") {
+    return {
+      reply: egy
+        ? "طلب **المأمورية الخارجية** محتاج إثبات الموقع (GPS) وصورة سكرين شوت — افتح نافذة المأمورية من الزر اللي تحت وقدّمها فورًا."
+        : ar
+          ? "يتطلب طلب **المأمورية الخارجية** إثبات الموقع الجغرافي وصورة إثبات — افتح بوابة المأمورية من الزر أدناه."
+          : "**External Mission** requests require GPS verification and screenshot proof — open the External Mission gate below to submit.",
+      actions: [
+        {
+          type: "open_modal",
+          modal: "outside_location",
+          label: ar ? "فتح طلب مأمورية خارجية" : "Open External Mission Gate",
+        },
+      ],
+    };
+  }
+  if (excResult?.kind === "draft") {
+    const d = excResult.draft;
+    const lbl = REQUEST_TYPE_LABELS[d.exceptionType] ?? { en: d.exceptionType, ar: d.exceptionType };
+    const reply = egy
+      ? `جهّزتلك مسودة طلب **${lbl.ar}** ليوم **${d.date}** تحت (بحالة **Pending** لحد موافقة HR/الأدمن) — راجع البيانات أو عدّلها واضغط **إرسال الطلب**.`
+      : ar
+        ? `تم تجهيز مسودة طلب **${lbl.ar}** بتاريخ **${d.date}** أدناه (بحالة انتظار موافقة الإدارة) — راجع التفاصيل واضغط **إرسال الطلب**.`
+        : `I prepared a pending **${lbl.en}** request for **${d.date}** below. Review or edit any field and click **Submit Request** (Admin/HR approval required).`;
+    return {
+      reply,
+      actions: [{ type: "switch_tab", tab: "exceptions", label: ar ? "صفحة طلباتي" : "My Requests" }],
+      draft: d,
+      drafts: [d],
+    };
+  }
+
+  // 0d. Prompt-to-Task creation draft (English, Arabic, Franco-Arabic — strictly self-assigned, status="assigned")
   if (isWorkerTaskCreationIntent(text)) {
     const drafts = parseWorkerTaskDraftsFromPrompt(text, {
       todayCairoYmd: ctx.todayCairoYmd,
@@ -57,7 +172,7 @@ export function generateWorkerLocalReply(
           if (d.projectName) meta.push(d.projectName);
           if (d.priority !== "medium") meta.push(d.priority);
           if (d.dueDate) meta.push(`Due ${d.dueDate}`);
-          if (d.subtasks.length > 0) meta.push(`${d.subtasks.length} subtasks`);
+          if (d.subtasks.length > 0) meta.push(`${d.subtasks.length} brief items`);
           const suffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
           return `${drafts.length > 1 ? `${i + 1}. ` : "- "}**${d.title}**${suffix}`;
         })
@@ -237,8 +352,8 @@ export function generateWorkerLocalReply(
 
     return {
       reply: ar
-        ? `**ملخص مهامك الشخصية:**\n- مفتوحة: **${t.openCount}** (قيد التنفيذ: ${t.inProgressCount} · بانتظار المراجعة: ${t.pendingApprovalCount}) · مكتملة: **${t.completedCount}**.\n\n**أهم مهامك الحالية:**\n${taskLines}\n\nلتسليم أي مهمة للمراجعة، افتحها وغير حالتها إلى **بانتظار الموافقة (Pending Approval)**.`
-        : `**Your Tasks Summary:**\n- Open: **${t.openCount}** (In progress: ${t.inProgressCount} · Pending approval: ${t.pendingApprovalCount}) · Completed: **${t.completedCount}**.\n\n**Top Open Tasks:**\n${taskLines}\n\nTo submit a finished task, open it and move its status to **Pending Approval**.`,
+        ? `**ملخص مهامك الشخصية:**\n- مفتوحة: **${t.openCount}** (قيد التنفيذ: ${t.inProgressCount} · مراجعة شريف: ${t.pendingApprovalCount}) · مكتملة: **${t.completedCount}**.\n\n**أهم مهامك الحالية:**\n${taskLines}\n\nلتسليم أي مهمة بعد الانتهاء، افتحها وأضف ملفاتك في **Task Submissions** ثم اضغط **Submit to AM Edit**.`
+        : `**Your Tasks Summary:**\n- Open: **${t.openCount}** (In progress: ${t.inProgressCount} · Review by Sherif: ${t.pendingApprovalCount}) · Completed: **${t.completedCount}**.\n\n**Top Open Tasks:**\n${taskLines}\n\nTo submit a finished task, open it, add your links in **Task Submissions**, and click **Submit to AM Edit**.`,
       actions: taskActions,
     };
   }

@@ -1069,6 +1069,68 @@ export default function WorkerNotificationCenter({
                                       {item.preview}
                                     </p>
 
+                                    {/* Visual 5-Stage Checkpoint Stepper for Task Notifications */}
+                                    {item.kind === "task" && item.taskStage && (
+                                      <div
+                                        dir="ltr"
+                                        className="mt-2 rounded-lg border border-zinc-200/80 bg-white/80 px-2 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/70"
+                                      >
+                                        <div className="flex items-center justify-between gap-1">
+                                          {(
+                                            [
+                                              { id: "assigned", short: "Assigned" },
+                                              { id: "in-progress", short: "Work" },
+                                              { id: "edit", short: "AM Edit" },
+                                              { id: "pending-approval", short: "Sherif" },
+                                              { id: "completed", short: "Done" },
+                                            ] as const
+                                          ).map((step, si, arr) => {
+                                            const activeIdx = arr.findIndex((s) => s.id === item.taskStage);
+                                            const reached = activeIdx >= si;
+                                            const isCurrent = activeIdx === si;
+                                            const isSherifBounce = isCurrent && item.taskStage === "edit" && item.returnedBySherif;
+                                            return (
+                                              <div key={step.id} className="flex flex-1 items-center gap-1 min-w-0">
+                                                <span
+                                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                                    isSherifBounce
+                                                      ? "bg-red-600 ring-2 ring-red-500/30"
+                                                      : isCurrent
+                                                        ? "bg-sky-600 ring-2 ring-sky-500/30 dark:bg-sky-400"
+                                                        : reached
+                                                          ? "bg-emerald-500"
+                                                          : "bg-zinc-300 dark:bg-zinc-700"
+                                                  }`}
+                                                />
+                                                <span
+                                                  className={`truncate text-[9px] font-semibold ${
+                                                    isSherifBounce
+                                                      ? "text-red-700 dark:text-red-300"
+                                                      : isCurrent
+                                                        ? "text-zinc-900 dark:text-white"
+                                                        : reached
+                                                          ? "text-zinc-600 dark:text-zinc-400"
+                                                          : "text-zinc-400 dark:text-zinc-600"
+                                                  }`}
+                                                >
+                                                  {step.short}
+                                                </span>
+                                                {si < arr.length - 1 && (
+                                                  <span
+                                                    className={`h-[1.5px] flex-1 rounded-full ${
+                                                      activeIdx > si
+                                                        ? "bg-emerald-400 dark:bg-emerald-600"
+                                                        : "bg-zinc-200 dark:bg-zinc-800"
+                                                    }`}
+                                                  />
+                                                )}
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
+
                                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400 dark:text-zinc-500">
                                       {(() => {
                                         const rawSender = item.sender?.trim() || "";
@@ -1088,6 +1150,37 @@ export default function WorkerNotificationCenter({
                                           <span className="truncate max-w-[160px]">{rawSender}</span>
                                         ) : null;
                                       })()}
+                                      {item.workerNames && item.workerNames.length > 0 && (
+                                        <span className="rounded-md border border-zinc-200/80 bg-zinc-50 px-1.5 py-0.5 font-semibold text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                                          Team: {item.workerNames.slice(0, 2).join(", ")}
+                                        </span>
+                                      )}
+                                      {item.finishedAtIso && (
+                                        <span className="rounded-md border border-violet-200/80 bg-violet-50 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-violet-700 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-300">
+                                          Finished{" "}
+                                          {(() => {
+                                            const fd = new Date(item.finishedAtIso);
+                                            return Number.isNaN(fd.getTime())
+                                              ? item.finishedAtIso.slice(11, 16)
+                                              : fd.toLocaleTimeString("en-US", {
+                                                  timeZone: "Africa/Cairo",
+                                                  hour: "2-digit",
+                                                  minute: "2-digit",
+                                                  hour12: false,
+                                                });
+                                          })()}
+                                        </span>
+                                      )}
+                                      {(item.returnedBySherif || (item.editsCount && item.editsCount > 0)) && (
+                                        <span className="rounded-md border border-red-200 bg-red-50 px-1.5 py-0.5 font-bold text-red-700 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300">
+                                          Edits by Sherif
+                                          {item.editsPreview
+                                            ? ` · ${item.editsPreview.slice(0, 36)}`
+                                            : item.editsCount
+                                              ? ` (${item.editsCount})`
+                                              : ""}
+                                        </span>
+                                      )}
                                       {item.badgeText && (
                                         <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                                           {item.badgeText}

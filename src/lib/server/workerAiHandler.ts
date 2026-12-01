@@ -32,17 +32,23 @@ import {
 } from "./workerAiContext";
 import {
   checkWorkerInputGuard,
+  sanitizeWorkerDrafts,
   sanitizeWorkerOutput,
-  sanitizeWorkerTaskDrafts,
   type WorkerAiAction,
+  type WorkerAiDraft,
   type WorkerTabId,
+  type WorkerVoiceDialect,
 } from "./workerAiGuard";
 import { generateWorkerLocalReply } from "./workerAiLocal";
 import {
   isWorkerTaskCreationIntent,
   parseWorkerTaskDraftsFromPrompt,
 } from "./workerAiTaskParser";
-import type { WorkerCreateTaskDraft } from "./workerAiTypes";
+import {
+  parseCreateExceptionDraft,
+  parsePersonalReportDraft,
+  parseUpdateOwnTaskStatusDraft,
+} from "./workerAiIntentParser";
 
 export const WORKER_AI_PER_MINUTE_LIMIT = 10;
 export const WORKER_AI_PER_DAY_LIMIT = 60;
@@ -176,8 +182,8 @@ export interface WorkerAiSuccessPayload {
   blocked?: boolean;
   mode: "llm" | "local" | "guardrail";
   actions: WorkerAiAction[];
-  draft?: WorkerCreateTaskDraft | null;
-  drafts?: WorkerCreateTaskDraft[];
+  draft?: WorkerAiDraft | null;
+  drafts?: WorkerAiDraft[];
 }
 
 export async function handleWorkerAiRequest(
@@ -241,6 +247,12 @@ export async function handleWorkerAiRequest(
 
   const rawTab = String(body.currentTab ?? "tasks").trim() as WorkerTabId;
   const currentTab: WorkerTabId = VALID_TABS.has(rawTab) ? rawTab : "tasks";
+  const rawDialect = String(body.dialect ?? "").trim();
+  const dialect: WorkerVoiceDialect | undefined =
+    rawDialect === "ar-EG" || rawDialect === "ar-SA" || rawDialect === "en-US"
+      ? rawDialect
+      : undefined;
+  const voiceMode = body.voiceMode === true;
   const rawHistory = sanitizeHistory(body.history);
 
   // 4. Pre-LLM input restriction guard on BOTH current message AND untrusted multi-turn history
@@ -273,45 +285,69 @@ export async function handleWorkerAiRequest(
   const ctx = await loadWorkerAiContext(auth, currentTab, { fetchImpl, env, nowMs });
 
   // 6. Try free AI gateway chain (custom -> opencode -> groq -> gemini -> openrouter)
-  const systemPrompt = buildWorkerSystemPrompt(ctx);
+  const systemPrompt = buildWorkerSystemPrompt(ctx, { dialect, voiceMode });
   const messages: AiChatMessage[] = [...safeHistory, { role: "user", content: message }];
   const gw = await callAiGateway(
     {
       systemPrompt,
       messages,
-      maxTokens: 780,
+      maxTokens: 1000,
       temperature: 0.3,
       profile: "worker",
     },
     { fetchImpl, env },
   );
 
+  const tasksById = new Map(
+    ctx.tasks.items.map((item) => [item.id, { title: item.title, projectName: item.projectName }]),
+  );
   const draftSanitizeCtx = {
     projects: ctx.projects,
     allowedProjectIds: ctx.allowedProjectIds,
+    allowedTaskIds: ctx.allowedTaskIds,
+    tasksById,
+    todayCairoYmd: ctx.todayCairoYmd,
     defaultDepartment: ctx.profile.department || "general",
   };
 
   if (gw.ok && gw.text) {
     const { reply: rawReply, parsed } = extractMftActionsBlock(gw.text);
     const sanitized = sanitizeWorkerOutput(rawReply, parsed?.actions, ctx.allowedTaskIds);
-    let safeDrafts = sanitizeWorkerTaskDrafts(parsed?.draft, parsed?.drafts, draftSanitizeCtx);
+    let safeDrafts = sanitizeWorkerDrafts(parsed?.draft, parsed?.drafts, draftSanitizeCtx);
 
-    // Automatic fallback extraction when the user asked to create task(s) but the LLM omitted a valid draft block
-    if (safeDrafts.length === 0 && isWorkerTaskCreationIntent(message)) {
-      const parsedFallback = parseWorkerTaskDraftsFromPrompt(message, {
-        todayCairoYmd: ctx.todayCairoYmd,
-        projects: ctx.projects,
-        defaultDepartment: ctx.profile.department || "general",
-      });
-      safeDrafts = sanitizeWorkerTaskDrafts(null, parsedFallback, draftSanitizeCtx);
+    // Automatic structured fallback when the worker asked for an actionable card or report
+    // but the external LLM answered in plain text without emitting a valid mft-actions draft block
+    if (safeDrafts.length === 0) {
+      const fallbackCandidates: WorkerAiDraft[] = [];
+      const repDraft = parsePersonalReportDraft(message);
+      if (repDraft) fallbackCandidates.push(repDraft);
+
+      const statusDraft = parseUpdateOwnTaskStatusDraft(message, ctx.tasks.items);
+      if (statusDraft) fallbackCandidates.push(statusDraft);
+
+      const excRes = parseCreateExceptionDraft(message, ctx.todayCairoYmd);
+      if (excRes?.kind === "draft") fallbackCandidates.push(excRes.draft);
+
+      if (fallbackCandidates.length === 0 && isWorkerTaskCreationIntent(message)) {
+        fallbackCandidates.push(
+          ...parseWorkerTaskDraftsFromPrompt(message, {
+            todayCairoYmd: ctx.todayCairoYmd,
+            projects: ctx.projects,
+            defaultDepartment: ctx.profile.department || "general",
+          }),
+        );
+      }
+
+      if (fallbackCandidates.length > 0) {
+        safeDrafts = sanitizeWorkerDrafts(null, fallbackCandidates, draftSanitizeCtx);
+      }
     }
 
     if (sanitized.reply.length > 0) {
       const fallbackActions =
         sanitized.actions.length > 0
           ? sanitized.actions
-          : generateWorkerLocalReply(message, ctx).actions;
+          : generateWorkerLocalReply(message, ctx, { dialect, voiceMode }).actions;
       const safeFallback = sanitizeWorkerOutput(
         sanitized.reply,
         fallbackActions,
@@ -330,9 +366,9 @@ export async function handleWorkerAiRequest(
   }
 
   // 7. Deterministic bilingual local fallback (always works with zero API keys!)
-  const local = generateWorkerLocalReply(message, ctx);
+  const local = generateWorkerLocalReply(message, ctx, { dialect, voiceMode });
   const safeLocal = sanitizeWorkerOutput(local.reply, local.actions, ctx.allowedTaskIds);
-  const safeLocalDrafts = sanitizeWorkerTaskDrafts(local.draft, local.drafts, draftSanitizeCtx);
+  const safeLocalDrafts = sanitizeWorkerDrafts(local.draft, local.drafts, draftSanitizeCtx);
   const payload: WorkerAiSuccessPayload = {
     ok: true,
     reply: safeLocal.reply,

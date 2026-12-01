@@ -264,9 +264,9 @@ export default function ExpensesPanel({
   ];
 
   return (
-    <section className="space-y-5 animate-fade-in" aria-labelledby="expenses-heading" dir="rtl" lang="ar">
+    <section className="space-y-4 animate-fade-in" aria-labelledby="expenses-heading" dir="rtl" lang="ar">
       {/* Header + Totals Summary */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2 id="expenses-heading" className="text-xl font-extrabold tracking-tight text-zinc-950 dark:text-white">
             المصروفات والمأموريات
@@ -276,20 +276,20 @@ export default function ExpensesPanel({
           </p>
         </div>
 
-        <div className="grid grid-cols-3 gap-2.5">
-          <div className="rounded-2xl border border-zinc-200/90 bg-white px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-2xl border border-zinc-200/80 bg-white px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900">
             <span className="block text-[10px] font-semibold text-zinc-500 dark:text-zinc-400">المعتمد</span>
             <span className="font-mono text-sm font-extrabold tabular-nums text-emerald-700 dark:text-emerald-400">
               {egp(summary.approvedTotal)}
             </span>
           </div>
-          <div className="rounded-2xl border border-zinc-200/90 bg-white px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="rounded-2xl border border-zinc-200/80 bg-white px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900">
             <span className="block text-[10px] font-semibold text-zinc-500 dark:text-zinc-400">قيد الانتظار</span>
             <span className="font-mono text-sm font-extrabold tabular-nums text-amber-700 dark:text-amber-400">
               {egp(summary.pendingTotal)}
             </span>
           </div>
-          <div className="rounded-2xl border border-zinc-200/90 bg-white px-3.5 py-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="rounded-2xl border border-zinc-200/80 bg-white px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900">
             <span className="block text-[10px] font-semibold text-zinc-500 dark:text-zinc-400">الطلبات</span>
             <span className="font-mono text-sm font-extrabold tabular-nums text-zinc-900 dark:text-white">
               {ar(summary.totalCount)}
@@ -298,7 +298,7 @@ export default function ExpensesPanel({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Left: New Expense Form */}
         <form onSubmit={(e) => void submit(e)} className="ui-card space-y-4 p-5 sm:p-6 lg:col-span-5" id="worker-expense-form">
           <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="نوع الطلب">

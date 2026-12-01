@@ -10,7 +10,14 @@ export interface CommandPaletteProject {
   totalCount: number;
 }
 
-export type WorkerTabId = "tasks" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
+export type WorkerTabId =
+  | "tasks"
+  | "vault"
+  | "time"
+  | "alerts"
+  | "exceptions"
+  | "expenses"
+  | "profile";
 
 export interface WorkerCommandPaletteProps {
   open: boolean;
@@ -26,6 +33,7 @@ export interface WorkerCommandPaletteProps {
   onOpenTask: (taskId: string) => void;
   onSelectProject: (projectId: string) => void;
   onOpenProjectChat: (projectId: string) => void;
+  onOpenProjectVault?: (projectId: string) => void;
   onNavigateTab: (tab: WorkerTabId) => void;
   onStartShift: () => void;
   onRequestOvertime: () => void;
@@ -131,6 +139,7 @@ export default function WorkerCommandPalette({
   onOpenTask,
   onSelectProject,
   onOpenProjectChat,
+  onOpenProjectVault,
   onNavigateTab,
   onStartShift,
   onRequestOvertime,
@@ -269,6 +278,17 @@ export default function WorkerCommandPalette({
       });
     }
 
+    items.push({
+      id: "act:client-vault",
+      group: "Actions",
+      title: "Open Client Vault · Canva, Drive & Client Files",
+      subtitle: "Smart search strategies, calendars, references & mood boards",
+      keywords:
+        "vault client data canva drive figma strategy calendar mood boards references links ملفات العملاء كانفا درايف",
+      icon: "project",
+      run: () => onNavigateTab("vault"),
+    });
+
     // 2. Own Projects
     for (const p of projects) {
       items.push({
@@ -281,6 +301,18 @@ export default function WorkerCommandPalette({
         icon: "project",
         run: () => onSelectProject(p.id),
       });
+      if (onOpenProjectVault) {
+        items.push({
+          id: `proj-vault:${p.id}`,
+          group: "Projects",
+          title: `${p.name} — Client Data Vault`,
+          subtitle: "Open Canva, Google Drive, strategies & references",
+          badge: "Vault",
+          keywords: `vault client data links canva drive ${p.name} ملفات مشروع`,
+          icon: "project",
+          run: () => onOpenProjectVault(p.id),
+        });
+      }
       items.push({
         id: `proj-chat:${p.id}`,
         group: "Projects",
@@ -296,7 +328,15 @@ export default function WorkerCommandPalette({
     // 3. Own Tasks (assigned to worker, open first)
     const sortedTasks = [...tasks].sort((a, b) => {
       const rank = (s?: string) =>
-        s === "in-progress" ? 0 : s === "assigned" ? 1 : s === "pending-approval" ? 2 : 3;
+        s === "edit"
+          ? 0
+          : s === "in-progress"
+            ? 1
+            : s === "assigned"
+              ? 2
+              : s === "pending-approval"
+                ? 3
+                : 4;
       return rank(a.status) - rank(b.status);
     });
     for (const t of sortedTasks.slice(0, 60)) {
@@ -305,11 +345,13 @@ export default function WorkerCommandPalette({
       const statusLabel =
         t.status === "in-progress"
           ? "In Progress"
-          : t.status === "pending-approval"
-            ? "In Review"
-            : t.status === "completed"
-              ? "Completed"
-              : "To Do";
+          : t.status === "edit"
+            ? "AM Edit"
+            : t.status === "pending-approval"
+              ? "Review by Sherif"
+              : t.status === "completed"
+                ? "Completed"
+                : "Assigned";
       items.push({
         id: `task:${t.id}`,
         group: "Tasks",
@@ -325,6 +367,7 @@ export default function WorkerCommandPalette({
     // 4. Navigation Tabs
     const navTabs: Array<{ id: WorkerTabId; title: string; subtitle: string; kw: string }> = [
       { id: "tasks", title: "Tasks & Projects", subtitle: "Your workspace board, list & calendar", kw: "home tasks projects مهام" },
+      { id: "vault", title: "Client Vault · ملفات العملاء", subtitle: "Canva boards, Google Drive, strategies & references", kw: "vault client data links canva drive figma ملفات العملاء" },
       { id: "time", title: "Time & Shift", subtitle: "Live shift timer, 7-day hours & permissions", kw: "time shift hours attendance وقت حضور" },
       { id: "alerts", title: "HR Alerts & Notices", subtitle: "Announcements and directives from HR", kw: "alerts notices hr تنبيهات" },
       { id: "exceptions", title: "Requests & Leave", subtitle: "Overtime, permissions, leave & advances", kw: "requests exceptions leave طلبات إجازات" },
@@ -361,6 +404,7 @@ export default function WorkerCommandPalette({
     onOpenAiAssistant,
     onSelectProject,
     onOpenProjectChat,
+    onOpenProjectVault,
     onOpenTask,
   ]);
 

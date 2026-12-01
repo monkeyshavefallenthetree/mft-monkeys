@@ -14,11 +14,17 @@ export type AlertRow = {
   createdAt?: Timestamp;
   sentBy?: string;
   taskId?: string;
+  taskStage?: "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" | string;
   projectId?: string;
   projectName?: string;
   assignedByName?: string;
   assignedByEmail?: string;
   assignedByRole?: string;
+  workerNames?: string[];
+  finishedAtIso?: string;
+  editsCount?: number;
+  editsPreview?: string;
+  returnedBySherif?: boolean;
   hasPenalty?: boolean;
   penaltyApplied?: number;
   [k: string]: unknown;

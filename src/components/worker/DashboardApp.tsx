@@ -127,8 +127,9 @@ import SmartLateClockInModal, { type SmartLateClockInChoice } from "./SmartLateC
 import OutsideLocationMissionModal from "./OutsideLocationMissionModal";
 import PermissionLeaveCard from "./PermissionLeaveCard";
 import ExpensesPanel from "./ExpensesPanel";
+import ClientVaultPanel from "./ClientVaultPanel";
 import PwaPushBanner from "./PwaPushBanner";
-import WorkerAiAssistant from "./WorkerAiAssistant";
+import WorkerAiAssistant, { clearWorkerAiHistory } from "./WorkerAiAssistant";
 import WorkerNotificationCenter from "./WorkerNotificationCenter";
 import WorkerTodayHero from "./WorkerTodayHero";
 import WorkerCommandPalette, { type CommandPaletteProject } from "./WorkerCommandPalette";
@@ -140,7 +141,7 @@ import { sendWebPushToWorkers, showBackgroundNotification } from "@/lib/worker/w
 const MARKETING =
   process.env.NEXT_PUBLIC_MARKETING_SITE_URL?.replace(/\/$/, "") ?? "";
 
-type Tab = "tasks" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
+type Tab = "tasks" | "vault" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
 
 type WorkerDoc = {
   email?: string;
@@ -171,6 +172,7 @@ type WorkerDoc = {
 
 const ICON = {
   tasks: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4",
+  vault: "M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z",
   time: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
   alerts: "M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9",
   exceptions: "M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z",
@@ -203,6 +205,7 @@ function Icon({ d, className = "h-4 w-4" }: { d: string; className?: string }) {
 
 const TABS: { id: Tab; label: string; short: string; icon: string }[] = [
   { id: "tasks", label: "Tasks", short: "Tasks", icon: ICON.tasks },
+  { id: "vault", label: "Client Vault", short: "Vault", icon: ICON.vault },
   { id: "time", label: "Work Session", short: "Shift", icon: ICON.time },
   { id: "alerts", label: "HR Alerts", short: "Alerts", icon: ICON.alerts },
   { id: "exceptions", label: "Requests", short: "Requests", icon: ICON.exceptions },
@@ -340,11 +343,14 @@ export default function DashboardApp() {
   const [aiAssistantOpen, setAiAssistantOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notifSettingsSignal, setNotifSettingsSignal] = useState(0);
+  const [alertsStripDismissed, setAlertsStripDismissed] = useState(false);
+  const [requestsQuotasExpanded, setRequestsQuotasExpanded] = useState(false);
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
+  const [vaultFocusProjectId, setVaultFocusProjectId] = useState<string | null>(null);
   const [tasksExternalFilter, setTasksExternalFilter] = useState<{
     seq: number;
     projectId?: string | null;
-    status?: "all" | "assigned" | "in-progress" | "pending-approval" | "completed" | null;
+    status?: "all" | "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" | null;
     priority?: "all" | "urgent" | "high" | "medium" | "low" | null;
     due?: "all" | "overdue" | "today" | "week" | "none" | null;
     scope?: "all" | "assigned-me" | "created-me" | null;
@@ -353,6 +359,7 @@ export default function DashboardApp() {
   } | null>(null);
   const desktopTabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({
     tasks: null,
+    vault: null,
     time: null,
     alerts: null,
     exceptions: null,
@@ -590,8 +597,23 @@ export default function DashboardApp() {
   }, [reducedMotion]);
 
   useEffect(() => {
-    const fromUrl = new URLSearchParams(window.location.search).get("tab") as Tab | null;
-    if (fromUrl && TAB_IDS.includes(fromUrl)) setTabState(fromUrl);
+    const searchParams = new URLSearchParams(window.location.search);
+    const fromUrl = searchParams.get("tab") as Tab | null;
+    const taskParam = searchParams.get("task");
+    const projectChatParam = searchParams.get("projectChat");
+    if (taskParam && taskParam.trim()) {
+      setFocusTaskId(taskParam.trim());
+      setTabState("tasks");
+    } else if (projectChatParam && projectChatParam.trim()) {
+      setFocusTaskId(`project:${projectChatParam.trim()}`);
+      setTabState("tasks");
+    } else if (fromUrl && TAB_IDS.includes(fromUrl)) {
+      setTabState(fromUrl);
+      const projParam = searchParams.get("project");
+      if (fromUrl === "vault" && projParam && projParam.trim()) {
+        setVaultFocusProjectId(projParam.trim());
+      }
+    }
     setSoundOn(isSoundEnabled());
     setOnline(navigator.onLine);
     void syncServerClock();
@@ -1539,7 +1561,10 @@ export default function DashboardApp() {
     if (opts?.reasonNotice) {
       sessionStorage.setItem("shiftEndNotice", opts.reasonNotice);
     }
-    if (uid) consumeOfficePinVerification(uid, cairoYmd(new Date(nowMs)));
+    if (uid) {
+      consumeOfficePinVerification(uid, cairoYmd(new Date(nowMs)));
+      clearWorkerAiHistory(uid);
+    }
     sessionStorage.removeItem("mft_office_verified_date");
     sessionStorage.removeItem("workerLoginTime");
     sessionStorage.removeItem("workerShiftMode");
@@ -2696,7 +2721,7 @@ export default function DashboardApp() {
         };
         allOwnRows.push(row);
 
-        const isOpen = s === "assigned" || s === "in-progress";
+        const isOpen = s === "assigned" || s === "in-progress" || s === "edit";
         if (isOpen) {
           pendingCount++;
           activeRows.push(row);
@@ -2747,9 +2772,16 @@ export default function DashboardApp() {
         const added = myDocs.filter((d) => !prevStatus.has(d.id) && d.data().createdBy !== uid);
         const approved = myDocs.filter((d) => prevStatus.get(d.id) === "pending-approval" && nextStatus.get(d.id) === "completed");
         const sentBack = myDocs.filter(
-          (d) => prevStatus.get(d.id) === "pending-approval" && ["assigned", "in-progress"].includes(nextStatus.get(d.id) ?? ""),
+          (d) => prevStatus.get(d.id) === "pending-approval" && ["assigned", "in-progress", "edit"].includes(nextStatus.get(d.id) ?? ""),
         );
-        const open = { label: "Open", onClick: () => setTab("tasks") };
+        const openTaskToast = (tid?: string) => ({
+          label: "Open",
+          onClick: () => {
+            if (tid) setFocusTaskId(tid);
+            setTab("tasks");
+          },
+        });
+        const open = openTaskToast(added.length === 1 ? added[0]!.id : undefined);
         if (added.length) {
           playTerminalBeep();
           const title = added.length > 1 ? `${added.length} new tasks assigned` : "New task assigned 📋";
@@ -2772,10 +2804,10 @@ export default function DashboardApp() {
         approved.forEach((d) => {
           playTerminalBeep();
           const desc = String(d.data().title ?? "");
-          toast.success("Task approved 🎉", { description: desc, action: open });
+          toast.success("Approved & Completed by Sherif 🎉", { description: desc, action: openTaskToast(d.id) });
           if (document.visibilityState !== "visible") {
             void showBackgroundNotification({
-              title: "Task approved 🎉",
+              title: "Approved by Sherif 🎉",
               body: desc,
               tab: "tasks",
               taskId: d.id,
@@ -2786,15 +2818,17 @@ export default function DashboardApp() {
         });
         sentBack.forEach((d) => {
           playTerminalBeep({ urgent: true });
-          const desc = `${String(d.data().title ?? "A task")} was sent back for revisions.`;
-          toast.warning("Changes requested", {
+          const isSherifReturn = d.data().returnedBySherif === true || nextStatus.get(d.id) === "edit";
+          const heading = isSherifReturn ? "Edits by Sherif" : "Changes requested";
+          const desc = `${String(d.data().title ?? "A task")} was returned for edits.`;
+          toast.warning(heading, {
             description: desc,
-            action: open,
+            action: openTaskToast(d.id),
             duration: 8000,
           });
           if (document.visibilityState !== "visible") {
             void showBackgroundNotification({
-              title: "Changes requested",
+              title: heading,
               body: desc,
               tab: "tasks",
               taskId: d.id,
@@ -3577,7 +3611,7 @@ export default function DashboardApp() {
               </kbd>
             </button>
 
-            {/* Personal AI Assistant */}
+            {/* Personal AI Assistant (single primary entry point + ⌘K) */}
             {profile?.status === "approved" && (
               <button
                 type="button"
@@ -3587,7 +3621,7 @@ export default function DashboardApp() {
                 aria-label="Open MFT Assistant"
               >
                 <Icon d={ICON.sparkles} className="h-4 w-4" />
-                <span className="hidden sm:inline">AI Help</span>
+                <span className="hidden sm:inline">AI</span>
               </button>
             )}
 
@@ -3620,26 +3654,20 @@ export default function DashboardApp() {
               openSettingsSignal={notifSettingsSignal}
             />
 
-            {/* Theme switcher */}
+            {/* Profile shortcut */}
             <button
               type="button"
-              onClick={toggleTheme}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-300 dark:hover:bg-zinc-700/80 dark:hover:text-white transition-colors cursor-pointer"
-              title={`Switch to ${isDark ? "light" : "dark"} mode`}
-              aria-label="Toggle theme"
+              onClick={() => setTab("profile")}
+              title="Profile, appearance & preferences"
+              aria-label="Open Profile & Preferences"
+              className={`hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                tab === "profile"
+                  ? "border-red-500 bg-red-50 text-red-700 dark:border-red-700 dark:bg-red-950/50 dark:text-red-300"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              }`}
             >
-              <Icon d={isDark ? ICON.sun : ICON.moon} />
+              {profile.firstName ? profile.firstName[0].toUpperCase() : "U"}
             </button>
-
-            {/* Home link */}
-            {MARKETING && (
-              <Link
-                href={MARKETING}
-                className="hidden sm:inline-flex h-9 items-center rounded-xl border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 transition-colors"
-              >
-                Website
-              </Link>
-            )}
 
             {/* Sign Out */}
             <button
@@ -3738,109 +3766,66 @@ export default function DashboardApp() {
       )}
 
       {/* ── Main Content Area ── */}
-      <main className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6">
+      <main className="mx-auto max-w-6xl space-y-4 p-4 sm:p-5">
         <div id="worker-pwa-push-banner">
           <PwaPushBanner db={firebaseClient.db} uid={uid} workerName={firstName} />
         </div>
 
-        {/* ── Prominent HR Broadcast / Unread Alert Banner (Appears across all tabs until read) ── */}
-        {unreadAlerts > 0 && tab !== "alerts" && (
-          <div
-            dir="rtl"
-            className="rounded-2xl border-2 border-red-600 bg-gradient-to-br from-red-50 via-white to-amber-50/60 dark:from-red-950/60 dark:via-zinc-900 dark:to-zinc-900 p-4 sm:p-5 shadow-lg animate-fade-in space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 dark:border-red-900/60 pb-2.5">
-              <div className="flex items-center gap-2">
-                <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-red-600 text-white text-base shadow-sm">
-                  📢
+        {/* ── Sleek 1-Line Dismissible Unread HR Notices Strip ── */}
+        {unreadAlerts > 0 && !alertsStripDismissed && tab !== "alerts" && (() => {
+          const latestUnread = alerts.find((a) => !a.isRead);
+          return (
+            <div
+              role="status"
+              className="mft-compact-strip justify-between border-amber-300/90 bg-amber-50/90 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-100 animate-fade-in"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="shrink-0 text-sm" aria-hidden>📢</span>
+                <span className="shrink-0 font-bold text-red-700 dark:text-red-300">
+                  {unreadAlerts} unread HR notice{unreadAlerts === 1 ? "" : "s"}
                 </span>
-                <div>
-                  <h2 className="text-sm sm:text-base font-extrabold text-red-700 dark:text-red-300 flex items-center gap-2">
-                    <span>رسالة / تنبيه هام من إدارة الموارد البشرية (HR Alert)</span>
-                    <span className="inline-flex items-center rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white">
-                      {unreadAlerts} غير مقروء
-                    </span>
-                  </h2>
-                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-                    يرجى قراءة الرسالة والضغط على &quot;تم الاطلاع&quot; لإخفائها من الشاشة الرئيسية
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                {unreadAlerts > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => void onMarkAllRead()}
-                    disabled={markingAll}
-                    className="rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-zinc-800 dark:text-red-300 cursor-pointer"
+                {latestUnread?.title && (
+                  <span
+                    dir="auto"
+                    className="hidden min-w-0 truncate text-xs text-amber-900/85 dark:text-amber-200/85 sm:inline"
                   >
-                    ✓ تأكيد قراءة الكل ({unreadAlerts})
-                  </button>
+                    · {latestUnread.title}
+                  </span>
                 )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setTab("alerts")}
-                  className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 cursor-pointer"
+                  className="rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
                 >
-                  فتح سجل التنبيهات
+                  Open Alerts
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onMarkAllRead()}
+                  disabled={markingAll}
+                  className="rounded-lg border border-amber-300 bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition hover:bg-white disabled:opacity-50 dark:border-amber-800 dark:bg-zinc-900/70 dark:text-amber-200 cursor-pointer"
+                >
+                  {markingAll ? "Marking…" : "Mark all read"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAlertsStripDismissed(true)}
+                  aria-label="Dismiss unread notices strip"
+                  className="rounded-lg p-1 text-amber-700/70 transition hover:bg-amber-200/60 hover:text-amber-950 dark:text-amber-300/70 dark:hover:bg-amber-900/50 cursor-pointer"
+                >
+                  ✕
                 </button>
               </div>
             </div>
-
-            <div className="space-y-2.5">
-              {alerts
-                .filter((a) => !a.isRead)
-                .slice(0, 3)
-                .map((a) => {
-                  const date = a.sentAt?.toDate?.() ?? a.createdAt?.toDate?.() ?? null;
-                  const isBroadcast = a.recipient === "all" || !a.workerId;
-                  return (
-                    <div
-                      key={a.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-red-200/80 dark:border-red-900/50 bg-white/90 dark:bg-zinc-900/90 p-3.5 shadow-xs"
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-flex items-center rounded-md bg-red-100 dark:bg-red-950/70 px-2 py-0.5 text-[10px] font-bold text-red-700 dark:text-red-300">
-                            {isBroadcast ? "🌐 تعميم للجميع" : "👤 تنبيه خاص"}
-                          </span>
-                          {(a.priority === "high" || a.type === "urgent_directive") && (
-                            <span className="inline-flex items-center rounded-md bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
-                              ⚡ عاجل وهام
-                            </span>
-                          )}
-                          <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
-                            {a.title || "رسالة من الإدارة"}
-                          </h3>
-                        </div>
-                        <p className="text-xs sm:text-sm leading-relaxed text-zinc-700 dark:text-zinc-200 whitespace-pre-line">
-                          {a.message}
-                        </p>
-                        <p className="text-[11px] text-zinc-400">
-                          {date ? `${cairoYmd(date)} · ${formatCairoTime(date)}` : "الآن"}
-                          {a.sentBy ? ` · بواسطة ${a.sentBy}` : ""}
-                        </p>
-                      </div>
-                      <div className="shrink-0 flex items-center gap-2 self-end sm:self-center">
-                        <button
-                          type="button"
-                          onClick={() => void onMarkRead(a.id)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 hover:bg-red-500 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition cursor-pointer"
-                        >
-                          <span>✓ تم الاطلاع</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         <div id={`worker-tabpanel-${tab}`} role="tabpanel" aria-labelledby={`worker-tab-${tab}`}>
         {/* TAB: TASKS (home) */}
         {tab === "tasks" && (
-          <div className="space-y-6">
+          <div className="space-y-4">
             <WorkerTodayHero
               greeting={greetingFor()}
               firstName={firstName}
@@ -3917,6 +3902,10 @@ export default function DashboardApp() {
                 focusTaskId={focusTaskId}
                 onFocusTaskHandled={() => setFocusTaskId(null)}
                 onNewAdminMessage={handleNewAdminMessage}
+                onOpenProjectVault={(projectId) => {
+                  setVaultFocusProjectId(projectId);
+                  setTab("vault");
+                }}
                 externalFilter={tasksExternalFilter}
                 chatNotifications={chatNotifications}
               />
@@ -3924,9 +3913,26 @@ export default function DashboardApp() {
           </div>
         )}
 
+        {/* TAB: CLIENT VAULT (Canva, Drive, Strategies, Calendars, References) */}
+        {tab === "vault" && (
+          <ClientVaultPanel
+            db={firebaseClient.db}
+            uid={uid}
+            workerName={
+              `${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() ||
+              (profile.email ?? "Team Member")
+            }
+            workerEmail={firebaseClient.auth.currentUser?.email || profile.email || ""}
+            workerRole={profile.role}
+            isApprovedWorker={profile.status === "approved"}
+            initialProjectId={vaultFocusProjectId}
+            onInitialProjectConsumed={() => setVaultFocusProjectId(null)}
+          />
+        )}
+
         {/* TAB: WORK SESSION / TIME */}
         {tab === "time" && (
-          <section className="space-y-6 animate-fade-in" aria-labelledby="time-heading">
+          <section className="space-y-4 animate-fade-in" aria-labelledby="time-heading">
             {/* Holiday Protection Banner */}
             {todayHoliday && (
               <div className="rounded-2xl border-2 border-emerald-500 bg-gradient-to-r from-emerald-500/10 via-teal-500/10 to-amber-500/10 p-5 dark:border-emerald-500/40">
@@ -4156,88 +4162,104 @@ export default function DashboardApp() {
               </div>
             )}
 
-            {/* Policy, Cycle & Sync status */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              {/* Attendance & Shift Policy */}
-              <div className="ui-card p-5">
-                <div className="flex items-center justify-between mb-1">
-                  <h3 className="text-sm font-bold text-zinc-900 dark:text-white">Attendance Policy</h3>
-                  <span className="rounded bg-zinc-100 px-2 py-0.5 text-[10px] font-bold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                    {hrSettings.standardHours}h Shift
+            {/* Combined Policy, Cycle & Live Sync Summary Card */}
+            <div className="ui-card grid grid-cols-1 divide-y divide-zinc-200/80 dark:divide-zinc-800/80 md:grid-cols-2 md:divide-x md:divide-y-0">
+              {/* Left: Attendance Policy + Live Sync */}
+              <div className="p-4 sm:p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-bold text-zinc-900 dark:text-white">Attendance &amp; Sync</h3>
+                    <span className="rounded bg-zinc-100 px-2 py-0.5 text-[10px] font-bold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                      {hrSettings.standardHours}h Shift
+                    </span>
+                  </div>
+                  <span className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${online ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${online ? "bg-emerald-500" : "bg-amber-500"}`} />
+                    {online
+                      ? !onShift
+                        ? "Online"
+                        : lastSyncAt
+                          ? `Synced ${lastSyncAt.toLocaleTimeString("en-US", {
+                              timeZone: CAIRO_TZ,
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}`
+                          : "Syncing…"
+                      : "Offline — auto-retry"}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-zinc-500 leading-relaxed">
-                  Start: <strong className="text-zinc-700 dark:text-zinc-200">{formatTimeAmPm(hrSettings.shiftStartTime)}</strong> · Grace: <strong className="text-zinc-700 dark:text-zinc-200">{hrSettings.gracePeriodMinutes}m</strong> (until {latenessInfo.graceEndTimeStr}).
+
+                <p className="text-xs text-zinc-500 leading-relaxed">
+                  Start <strong className="text-zinc-700 dark:text-zinc-200">{formatTimeAmPm(hrSettings.shiftStartTime)}</strong> · Grace <strong className="text-zinc-700 dark:text-zinc-200">{hrSettings.gracePeriodMinutes}m</strong> (until {latenessInfo.graceEndTimeStr}) · Auto-saves every 15s.
                 </p>
-                <div className="mt-4">
-                  {!firstClockIn ? (
-                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300">
-                      No check-in recorded yet today.
+
+                {!firstClockIn ? (
+                  <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/80 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800/80 dark:bg-zinc-900/60 dark:text-zinc-300">
+                    No check-in recorded yet today.
+                  </div>
+                ) : isLate ? (
+                  <div className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>Checked in after {latenessInfo.graceEndTimeStr} (+{latenessInfo.lateMinutes}m late).</span>
+                      {todayLateEntry && (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            todayLateEntry.covered
+                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                              : "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300"
+                          }`}
+                        >
+                          {todayLateEntry.covered
+                            ? `✓ مغطى بإذن (${todayLateEntry.chargedMinutes} د)`
+                            : `💸 خصم من الراتب (${todayLateEntry.fallbackPenaltyDays || 0.25} يوم)`}
+                        </span>
+                      )}
                     </div>
-                  ) : isLate ? (
-                    <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span>Checked in after {latenessInfo.graceEndTimeStr} (+{latenessInfo.lateMinutes}m late).</span>
-                        {todayLateEntry && (
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              todayLateEntry.covered
-                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
-                                : "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300"
-                            }`}
-                          >
-                            {todayLateEntry.covered
-                              ? `✓ مغطى بإذن (${todayLateEntry.chargedMinutes} د)`
-                              : `💸 خصم من الراتب (${todayLateEntry.fallbackPenaltyDays || 0.25} يوم)`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {policyActive && todayLateEntry?.source !== "admin" && (
-                          <button
-                            type="button"
-                            onClick={() => setSmartLateIn({ clockIn: firstClockIn, overwrite: true })}
-                            className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500 cursor-pointer"
-                          >
-                            🔄 {todayLateEntry ? "تغيير الاختيار (إذن / خصم)" : "اختيار: إذن أم خصم؟"}
-                          </button>
-                        )}
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {policyActive && todayLateEntry?.source !== "admin" && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setExceptionType("late");
-                            setTab("exceptions");
-                          }}
-                          className="font-semibold underline underline-offset-2 cursor-pointer"
+                          onClick={() => setSmartLateIn({ clockIn: firstClockIn, overwrite: true })}
+                          className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-500 cursor-pointer"
                         >
-                          Submit excuse →
+                          🔄 {todayLateEntry ? "تغيير الاختيار (إذن / خصم)" : "اختيار: إذن أم خصم؟"}
                         </button>
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExceptionType("late");
+                          setTab("exceptions");
+                        }}
+                        className="font-semibold underline underline-offset-2 cursor-pointer"
+                      >
+                        Submit excuse →
+                      </button>
                     </div>
-                  ) : (
-                    <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-                      On time today — checked in at {formatCairoTime(firstClockIn)}.
-                    </div>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-emerald-200/90 bg-emerald-50/80 px-3 py-2 text-xs font-medium text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
+                    On time today — checked in at {formatCairoTime(firstClockIn)}.
+                  </div>
+                )}
               </div>
 
-              {/* Current Payroll Cycle */}
-              <div className="ui-card p-5">
-                <div className="flex items-center justify-between mb-1">
+              {/* Right: Current Payroll Cycle */}
+              <div className="p-4 sm:p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Icon d={ICON.calendar} className="h-4 w-4 text-red-600 dark:text-red-400" />
-                    <h3 className="text-sm font-bold text-zinc-900 dark:text-white">Current Cycle</h3>
+                    <h3 className="text-sm font-bold text-zinc-900 dark:text-white">Current Payroll Cycle</h3>
                   </div>
                   <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10px] font-bold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
                     Cutoff: {hrSettings.monthStartDay === 1 ? "1st" : `${hrSettings.monthStartDay}th`}
                   </span>
                 </div>
-                <p className="mt-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
                   {cycleRange.label}
                 </p>
-                <div className="mt-3 grid grid-cols-2 gap-2 text-xs border-t border-zinc-100 dark:border-zinc-800 pt-3">
-                  <div className="rounded-lg bg-zinc-50 p-2 dark:bg-zinc-900/60">
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/80 p-2.5 dark:border-zinc-800/80 dark:bg-zinc-900/60">
                     <span className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider">Advances (سلف)</span>
                     <p className="mt-0.5 font-mono text-sm font-bold text-amber-700 dark:text-amber-400">
                       {cycleAdvances > 0 ? `$${cycleAdvances.toLocaleString()}` : "$0"}
@@ -4248,43 +4270,11 @@ export default function DashboardApp() {
                       )}
                     </p>
                   </div>
-                  <div className="rounded-lg bg-zinc-50 p-2 dark:bg-zinc-900/60">
+                  <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/80 p-2.5 dark:border-zinc-800/80 dark:bg-zinc-900/60">
                     <span className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider">Allowances (بدلات)</span>
                     <p className="mt-0.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">
                       {cycleAllowances > 0 ? `+$${cycleAllowances.toLocaleString()}` : "$0"}
                     </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Sync status */}
-              <div className="ui-card p-5">
-                <h3 className="text-sm font-bold text-zinc-900 dark:text-white">Sync status</h3>
-                <p className="mt-1 text-xs text-zinc-500 leading-relaxed">
-                  Your hours save automatically every 15 seconds while you&apos;re on shift, and whenever you switch tabs.
-                </p>
-                <div className="mt-4 space-y-2 border-t border-zinc-100 pt-3 text-xs dark:border-zinc-800">
-                  <div className="flex items-center justify-between text-zinc-500">
-                    <span>Connection</span>
-                    <span className={`inline-flex items-center gap-1.5 font-semibold ${online ? "text-emerald-600" : "text-amber-600"}`}>
-                      <span className={`h-1.5 w-1.5 rounded-full ${online ? "bg-emerald-500" : "bg-amber-500"}`} />
-                      {online ? "Online" : "Offline — will retry"}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-zinc-500">
-                    <span>Last saved</span>
-                    <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                      {!onShift
-                        ? "Not on shift"
-                        : lastSyncAt
-                          ? lastSyncAt.toLocaleTimeString("en-US", {
-                              timeZone: CAIRO_TZ,
-                              hour: "2-digit",
-                              minute: "2-digit",
-                              second: "2-digit",
-                            })
-                          : "Saving…"}
-                    </span>
                   </div>
                 </div>
               </div>
@@ -4482,7 +4472,7 @@ export default function DashboardApp() {
 
         {/* TAB: EXCEPTIONS */}
         {tab === "exceptions" && (
-          <section className="space-y-6 animate-fade-in" aria-labelledby="ex-head">
+          <section className="space-y-4 animate-fade-in" aria-labelledby="ex-head">
             <div>
               <h2 id="ex-head" className="text-xl font-bold text-zinc-900 dark:text-white">Requests &amp; Permissions (الطلبات والأذونات)</h2>
               <p className="text-xs text-zinc-500">
@@ -4490,7 +4480,62 @@ export default function DashboardApp() {
               </p>
             </div>
 
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            {/* Collapsible Policy Quotas Strip */}
+            {(() => {
+              const permRemStrip = remainingQuota(policyUsage, policyCfg);
+              return (
+                <div className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-xs dark:border-zinc-800/80 dark:bg-zinc-900">
+                  <button
+                    type="button"
+                    aria-expanded={requestsQuotasExpanded}
+                    onClick={() => setRequestsQuotasExpanded((v) => !v)}
+                    className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left text-xs transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-zinc-900 dark:text-white">Policy Quotas</span>
+                      <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 tabular-nums dark:bg-indigo-950/50 dark:text-indigo-300">
+                        Permissions: {permRemStrip.count}/{policyCfg.permissionMaxCount} ({permRemStrip.minutes}m left)
+                      </span>
+                      <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700 tabular-nums dark:bg-sky-950/50 dark:text-sky-300">
+                        Annual Leave: {leaveAccrual.requestableDays}d
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                      {requestsQuotasExpanded ? "Hide details ▴" : "Full policy & ledger ▾"}
+                    </span>
+                  </button>
+                  {requestsQuotasExpanded && (
+                    <div className="border-t border-zinc-200/80 p-3 dark:border-zinc-800/80">
+                      <PermissionLeaveCard
+                        cfg={policyCfg}
+                        policyActive={policyActive}
+                        effectiveFrom={hrSettings.policy2026EffectiveFrom ?? ""}
+                        usage={policyUsage}
+                        ledger={effectiveLedger}
+                        requiredEnd={todayRequiredEnd}
+                        now={new Date()}
+                        hireDate={hireFromProfile ?? hireFallback}
+                        hireDateIsFallback={!hireFromProfile && !!hireFallback}
+                        leaveLawType={profile.leaveLawType}
+                        usedLeave={bookedLeave}
+                        priorUsedLeaveDays={Number(profile.priorUsedLeaveDays) || 0}
+                        priorUsedAsOf={priorUsedRecordedOn(profile, hrSettings)}
+                        carriedOver={Number(profile.carriedOverLeaveDays) || 0}
+                        cycleLabel={cycleRange.label}
+                        onRequestLeave={() => setExceptionType("annual_leave")}
+                        onRequestUnpaidLeave={() => setExceptionType("unpaid_leave")}
+                        onRequestAdvanceLate={() => setExceptionType("advance_late")}
+                        onRequestEarlyPermission={() => setExceptionType("early_permission")}
+                        onRequestOvertime={() => setExceptionType("overtime")}
+                        onOpenExpenses={() => setTab("expenses")}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {/* Form */}
               <div className="ui-card p-6">
                 {(() => {
@@ -5359,7 +5404,7 @@ export default function DashboardApp() {
 
         {/* TAB: PROFILE */}
         {tab === "profile" && (
-          <section className="space-y-6 animate-fade-in" aria-labelledby="profile-heading">
+          <section className="space-y-4 animate-fade-in" aria-labelledby="profile-heading">
             <div className="ui-card p-6">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-zinc-200 pb-6 dark:border-zinc-800">
                 <div className="flex items-center gap-4">
@@ -5555,6 +5600,20 @@ export default function DashboardApp() {
                     </button>
                   </div>
                 </div>
+                {MARKETING && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-4">
+                    <div>
+                      <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">Company Website</p>
+                      <p className="text-xs text-zinc-500">Visit the public MFT marketing website.</p>
+                    </div>
+                    <Link
+                      href={MARKETING}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 transition-colors"
+                    >
+                      <span>Open Website ↗</span>
+                    </Link>
+                  </div>
+                )}
               </div>
             </div>
           </section>
@@ -6081,7 +6140,7 @@ export default function DashboardApp() {
           workerEmail={firebaseClient.auth.currentUser?.email || profile.email || ""}
           workerRole={profile.role}
           workerDepartment={profile.department}
-          currentTab={tab}
+          currentTab={tab === "vault" ? "tasks" : tab}
           onShift={onShift}
           todayCompletedSession={todayCompletedSession}
           open={aiAssistantOpen}
@@ -6135,6 +6194,10 @@ export default function DashboardApp() {
         onOpenProjectChat={(projectId) => {
           setFocusTaskId(`project:${projectId}`);
           setTab("tasks");
+        }}
+        onOpenProjectVault={(projectId) => {
+          setVaultFocusProjectId(projectId);
+          setTab("vault");
         }}
         onNavigateTab={(nextTab) => setTab(nextTab)}
         onStartShift={() => setShowShiftChoiceModal(true)}

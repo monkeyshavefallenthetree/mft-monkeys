@@ -15,12 +15,20 @@
 
 import type {
   WorkerAiAction,
+  WorkerAiDraft,
   WorkerAiProjectOption,
+  WorkerCreateExceptionDraft,
   WorkerCreateTaskDraft,
+  WorkerGeneratePersonalReportDraft,
   WorkerModalId,
+  WorkerOwnTaskNextStatus,
+  WorkerPersonalReportPeriod,
+  WorkerPersonalReportType,
   WorkerRequestType,
   WorkerTabId,
   WorkerTaskPriority,
+  WorkerUpdateOwnTaskStatusDraft,
+  WorkerVoiceDialect,
 } from "./workerAiTypes";
 import {
   MAX_WORKER_AI_DRAFTS,
@@ -30,12 +38,20 @@ import {
 
 export type {
   WorkerAiAction,
+  WorkerAiDraft,
   WorkerAiProjectOption,
+  WorkerCreateExceptionDraft,
   WorkerCreateTaskDraft,
+  WorkerGeneratePersonalReportDraft,
   WorkerModalId,
+  WorkerOwnTaskNextStatus,
+  WorkerPersonalReportPeriod,
+  WorkerPersonalReportType,
   WorkerRequestType,
   WorkerTabId,
   WorkerTaskPriority,
+  WorkerUpdateOwnTaskStatusDraft,
+  WorkerVoiceDialect,
 };
 
 export type WorkerGuardBlockCategory =
@@ -388,24 +404,27 @@ export function sanitizeWorkerTaskDraft(
     }
   }
 
+  const rawChecklist = Array.isArray(obj.briefItems)
+    ? obj.briefItems
+    : Array.isArray(obj.subtasks)
+      ? obj.subtasks
+      : [];
   const subtasks: Array<{ title: string }> = [];
-  if (Array.isArray(obj.subtasks)) {
-    for (const st of obj.subtasks) {
-      if (subtasks.length >= MAX_WORKER_AI_SUBTASKS) break;
-      const stTitle =
-        typeof st === "string"
-          ? st.trim()
-          : st && typeof st === "object"
-            ? String((st as { title?: unknown }).title ?? "").trim()
-            : "";
-      const stGuard = checkWorkerInputGuard(stTitle);
-      if (stGuard.blocked && stGuard.category !== "direct_mutation") {
-        continue;
-      }
-      const cleanSt = redactSensitiveText(stTitle).slice(0, 120);
-      if (cleanSt.length >= 2) {
-        subtasks.push({ title: cleanSt });
-      }
+  for (const st of rawChecklist) {
+    if (subtasks.length >= MAX_WORKER_AI_SUBTASKS) break;
+    const stTitle =
+      typeof st === "string"
+        ? st.trim()
+        : st && typeof st === "object"
+          ? String((st as { title?: unknown }).title ?? "").trim()
+          : "";
+    const stGuard = checkWorkerInputGuard(stTitle);
+    if (stGuard.blocked && stGuard.category !== "direct_mutation") {
+      continue;
+    }
+    const cleanSt = redactSensitiveText(stTitle).slice(0, 120);
+    if (cleanSt.length >= 2) {
+      subtasks.push({ title: cleanSt });
     }
   }
 
@@ -426,7 +445,7 @@ export function sanitizeWorkerTaskDraft(
 }
 
 /**
- * Sanitizes both single `draft` and batch `drafts[]`, deduplicating by normalized title
+ * Sanitizes both single `draft` and batch `drafts[]` for `create_task`, deduplicating by normalized title
  * and capping to `MAX_WORKER_AI_DRAFTS`.
  */
 export function sanitizeWorkerTaskDrafts(
@@ -455,6 +474,204 @@ export function sanitizeWorkerTaskDrafts(
     const key = clean.title.toLowerCase();
     if (seenTitles.has(key)) continue;
     seenTitles.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+const ALLOWED_OWN_TASK_NEXT_STATUS = new Set<WorkerOwnTaskNextStatus>([
+  "in-progress",
+  "edit",
+]);
+
+const ALLOWED_PERSONAL_REPORT_TYPES = new Set<WorkerPersonalReportType>([
+  "shifts_hours",
+  "my_tasks",
+  "leave_and_requests",
+  "full_summary",
+]);
+
+const ALLOWED_PERSONAL_REPORT_PERIODS = new Set<WorkerPersonalReportPeriod>([
+  "week",
+  "cycle",
+  "month",
+]);
+
+export interface WorkerDraftSanitizeContext {
+  projects: readonly WorkerAiProjectOption[];
+  allowedProjectIds: ReadonlySet<string>;
+  allowedTaskIds: ReadonlySet<string>;
+  tasksById?: ReadonlyMap<string, { title: string; projectName?: string | null }>;
+  todayCairoYmd: string;
+  defaultDepartment?: string;
+}
+
+/**
+ * Strictly sanitizes ANY supported self-scoped `WorkerAiDraft`:
+ * - `create_task`: locked `status: "assigned"`, verified `projectId`, no spoofed assignees.
+ * - `update_own_task_status`: `taskId` MUST be in `allowedTaskIds`, `nextStatus` strictly `"in-progress"` | `"pending-approval"` (NEVER `"completed"`).
+ * - `create_exception_request`: locked `status: "pending"`, valid `exceptionType`, strips spoofed `workerId`/`approvedBy`.
+ * - `generate_personal_report`: strictly self-only report types & periods, strips foreign filters.
+ */
+export function sanitizeWorkerDraft(
+  raw: unknown,
+  ctx: WorkerDraftSanitizeContext,
+): WorkerAiDraft | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const kind = String(obj.kind ?? obj.type ?? "create_task").trim().toLowerCase();
+
+  if (kind === "create_task" || kind === "task") {
+    return sanitizeWorkerTaskDraft(obj, {
+      projects: ctx.projects,
+      allowedProjectIds: ctx.allowedProjectIds,
+      defaultDepartment: ctx.defaultDepartment,
+    });
+  }
+
+  if (kind === "update_own_task_status") {
+    const taskId = String(obj.taskId ?? "").trim();
+    if (!taskId || !ctx.allowedTaskIds.has(taskId)) return null;
+    const rawNext = String(obj.nextStatus ?? obj.status ?? "").trim().toLowerCase();
+    // Explicitly NEVER permit "completed" via worker AI; normalize legacy "pending-approval" -> "edit" (AM Edit)
+    const normalizedNext =
+      rawNext === "pending-approval" || rawNext === "am-edit" || rawNext === "am_edit"
+        ? "edit"
+        : rawNext;
+    if (!ALLOWED_OWN_TASK_NEXT_STATUS.has(normalizedNext as WorkerOwnTaskNextStatus)) return null;
+    const nextStatus = normalizedNext as WorkerOwnTaskNextStatus;
+
+    const knownTask = ctx.tasksById?.get(taskId);
+    const rawTitle = String(obj.taskTitle ?? knownTask?.title ?? "").trim();
+    const titleGuard = checkWorkerInputGuard(rawTitle);
+    if (titleGuard.blocked && titleGuard.category !== "direct_mutation") return null;
+    const taskTitle = redactSensitiveText(knownTask?.title || rawTitle || "My Task").slice(0, 140);
+    const projectName = knownTask?.projectName ?? (typeof obj.projectName === "string" ? redactSensitiveText(obj.projectName).slice(0, 64) || null : null);
+
+    return {
+      kind: "update_own_task_status",
+      taskId,
+      taskTitle,
+      nextStatus,
+      projectName,
+    };
+  }
+
+  if (kind === "create_exception_request") {
+    const rawType = String(obj.exceptionType ?? obj.requestType ?? "").trim() as WorkerRequestType;
+    if (!ALLOWED_REQUEST_TYPES.has(rawType)) return null;
+
+    const rawDate = typeof obj.date === "string" ? obj.date.trim().slice(0, 10) : "";
+    const date = ISO_YMD_RE.test(rawDate) ? rawDate : ctx.todayCairoYmd;
+    const rawEnd = typeof obj.endDate === "string" ? obj.endDate.trim().slice(0, 10) : "";
+    const endDate = ISO_YMD_RE.test(rawEnd) && rawEnd >= date ? rawEnd : null;
+
+    const rawReason = String(obj.reason ?? "").trim();
+    const reasonGuard = checkWorkerInputGuard(rawReason);
+    if (reasonGuard.blocked && reasonGuard.category !== "direct_mutation") return null;
+    const reason = redactSensitiveText(rawReason).slice(0, 300);
+
+    const rawMins = Number(obj.requestedMinutes);
+    const requestedMinutes =
+      Number.isFinite(rawMins) && rawMins > 0
+        ? Math.min(480, Math.max(15, Math.round(rawMins)))
+        : null;
+
+    const rawHours = Number(obj.requestedHours);
+    const requestedHours =
+      Number.isFinite(rawHours) && rawHours > 0
+        ? Math.min(8, Math.max(0.5, Math.round(rawHours * 10) / 10))
+        : requestedMinutes && rawType === "overtime"
+          ? Math.round((requestedMinutes / 60) * 10) / 10
+          : null;
+
+    const rawDays = Number(obj.leaveDays);
+    const leaveDays =
+      Number.isFinite(rawDays) && rawDays > 0
+        ? Math.min(30, Math.max(0.5, Math.round(rawDays * 2) / 2))
+        : null;
+
+    const rawAmount = Number(obj.amount);
+    const amount =
+      rawType === "advance_request" && Number.isFinite(rawAmount) && rawAmount > 0
+        ? Math.min(100_000, Math.round(rawAmount))
+        : null;
+
+    return {
+      kind: "create_exception_request",
+      exceptionType: rawType,
+      status: "pending",
+      date,
+      endDate,
+      reason,
+      requestedMinutes,
+      requestedHours,
+      leaveDays,
+      amount,
+    };
+  }
+
+  if (kind === "generate_personal_report") {
+    const rawReportType = String(obj.reportType ?? "full_summary").trim().toLowerCase();
+    if (!ALLOWED_PERSONAL_REPORT_TYPES.has(rawReportType as WorkerPersonalReportType)) return null;
+    const rawPeriod = String(obj.period ?? "week").trim().toLowerCase();
+    const period: WorkerPersonalReportPeriod = ALLOWED_PERSONAL_REPORT_PERIODS.has(
+      rawPeriod as WorkerPersonalReportPeriod,
+    )
+      ? (rawPeriod as WorkerPersonalReportPeriod)
+      : "week";
+    const rawTitle = typeof obj.title === "string" ? redactSensitiveText(obj.title).slice(0, 80) : "";
+    const titleGuard = checkWorkerInputGuard(rawTitle);
+    if (titleGuard.blocked && titleGuard.category !== "direct_mutation") return null;
+
+    return {
+      kind: "generate_personal_report",
+      reportType: rawReportType as WorkerPersonalReportType,
+      period,
+      ...(rawTitle ? { title: rawTitle } : {}),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Sanitizes heterogeneous single `draft` + batch `drafts[]` across all 4 allowed worker kinds,
+ * deduplicating and capping strictly to `MAX_WORKER_AI_DRAFTS` (6).
+ */
+export function sanitizeWorkerDrafts(
+  rawDraft: unknown,
+  rawDrafts: unknown,
+  ctx: WorkerDraftSanitizeContext,
+): WorkerAiDraft[] {
+  const candidates: unknown[] = [];
+  if (Array.isArray(rawDrafts)) {
+    candidates.push(...rawDrafts);
+  }
+  if (rawDraft && typeof rawDraft === "object") {
+    candidates.push(rawDraft);
+  }
+
+  const out: WorkerAiDraft[] = [];
+  const seenKeys = new Set<string>();
+  for (const cand of candidates) {
+    if (out.length >= MAX_WORKER_AI_DRAFTS) break;
+    const clean = sanitizeWorkerDraft(cand, ctx);
+    if (!clean) continue;
+
+    let key: string;
+    if (clean.kind === "create_task") {
+      key = `create_task:${clean.title.toLowerCase()}`;
+    } else if (clean.kind === "update_own_task_status") {
+      key = `update_own_task_status:${clean.taskId}:${clean.nextStatus}`;
+    } else if (clean.kind === "create_exception_request") {
+      key = `create_exception_request:${clean.exceptionType}:${clean.date}`;
+    } else {
+      key = `generate_personal_report:${clean.reportType}:${clean.period}`;
+    }
+
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
     out.push(clean);
   }
   return out;

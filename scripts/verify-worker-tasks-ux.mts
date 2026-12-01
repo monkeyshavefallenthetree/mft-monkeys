@@ -69,8 +69,10 @@ const {
   isTaskDueToday,
   isTaskOverdue,
   isTaskUrgent,
+  normalizeTaskStatus,
   parseTaskDueDate,
   parseTaskWorkspacePrefs,
+  partitionActiveAndArchivedTasks,
   sortTasks,
   stripHtmlForSearch,
   taskDateToCairoYmd,
@@ -79,6 +81,18 @@ const {
 
 import type { ProjectRow, TaskRow } from "../src/lib/worker/tasks";
 import type { ChatNotification } from "../src/lib/worker/chatNotifications";
+
+const { sanitizeHttpUrl } = await import("../src/lib/worker/tasks.ts");
+const {
+  VAULT_EDIT_HISTORY_LIMIT,
+  buildVaultEditSummary,
+  canWorkerDeleteVaultItem,
+  detectVaultPlatformFromUrl,
+  formatVaultMonthLabel,
+  sanitizeVaultEditHistory,
+  smartSearchVaultItems,
+} = await import("../src/lib/worker/projectVault.ts");
+import type { ProjectVaultItem } from "../src/lib/worker/projectVault";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -557,6 +571,398 @@ test("parseTaskWorkspacePrefs safely parses valid, invalid, and corrupt storage 
     ),
     DEFAULT_TASK_PREFS,
   );
+});
+
+console.log("\n6. 5-Stage Sherif Task Workflow (AM Edit & Review by Sherif)");
+test("normalizeTaskStatus, computeFilterCounts, and filterAndSortTasks support 5-stage edit (AM Edit) cleanly", () => {
+  assert.equal(normalizeTaskStatus("assigned"), "assigned");
+  assert.equal(normalizeTaskStatus("in-progress"), "in-progress");
+  assert.equal(normalizeTaskStatus("edit"), "edit");
+  assert.equal(normalizeTaskStatus("pending-approval"), "pending-approval");
+  assert.equal(normalizeTaskStatus("completed"), "completed");
+  assert.equal(normalizeTaskStatus("unknown"), "assigned");
+
+  const withEdit: TaskRow[] = [
+    ...TASKS,
+    {
+      id: "t-edit-1",
+      title: "Ramadan Reel V2 (Edits by Sherif)",
+      projectId: "proj-alpha",
+      projectName: "Alpha Web Redesign",
+      department: "content-creation",
+      priority: "urgent",
+      status: "edit",
+      returnedBySherif: true,
+      assignedTo: "worker-1",
+      assignedWorkerName: "Ali",
+      dueDate: "2026-11-30" as unknown as Date,
+      submittedForEditAt: fakeTs("2026-11-29T09:55:00Z") as unknown as TaskRow["submittedForEditAt"],
+    },
+  ];
+  const counts = computeFilterCounts(withEdit, { uid: "worker-1", now: NOW });
+  assert.equal(counts.amEdit, 1);
+  assert.equal(counts.inReview, 1);
+  assert.equal(counts.total, 7);
+
+  const editOnly = filterAndSortTasks(
+    withEdit,
+    { ...DEFAULT_TASK_FILTERS, status: "edit" },
+    { uid: "worker-1", projects: PROJECTS, now: NOW },
+  );
+  assert.deepEqual(editOnly.map((t) => t.id), ["t-edit-1"]);
+
+  const byUpdated = sortTasks(withEdit, "updated", { projects: PROJECTS, now: NOW });
+  assert.equal(byUpdated[0]?.id, "t-edit-1", "submittedForEditAt must participate in recently-updated sort");
+});
+
+console.log("\n7. Client Data Vault (Platform Detection, Typo-Tolerant EN+AR Smart Search & Audit Trail)");
+test("detectVaultPlatformFromUrl, formatVaultMonthLabel, sanitizeHttpUrl, buildVaultEditSummary & 15-entry editHistory cap", () => {
+  assert.equal(detectVaultPlatformFromUrl("https://www.canva.com/design/DAG123/edit"), "canva");
+  assert.equal(detectVaultPlatformFromUrl("https://drive.google.com/drive/folders/abc"), "drive");
+  assert.equal(detectVaultPlatformFromUrl("https://docs.google.com/spreadsheets/d/xyz"), "drive");
+  assert.equal(detectVaultPlatformFromUrl("https://www.figma.com/file/abc/SilkMeadow"), "figma");
+  assert.equal(detectVaultPlatformFromUrl("https://www.notion.so/mft/Strategy-123"), "notion");
+  assert.equal(detectVaultPlatformFromUrl("https://www.loom.com/share/abc123"), "loom");
+  assert.equal(detectVaultPlatformFromUrl("https://www.instagram.com/silkmeadow/"), "social");
+  assert.equal(detectVaultPlatformFromUrl("https://frame.io/presentations/123"), "other");
+  assert.equal(detectVaultPlatformFromUrl("javascript:alert(1)"), "other");
+
+  assert.equal(sanitizeHttpUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeHttpUrl("data:text/html,<b>hi</b>"), null);
+  assert.equal(sanitizeHttpUrl("https://www.canva.com/design/1"), "https://www.canva.com/design/1");
+
+  assert.equal(formatVaultMonthLabel("2026-11"), "Nov 2026");
+  assert.equal(formatVaultMonthLabel("2026-01"), "Jan 2026");
+  assert.equal(formatVaultMonthLabel("evergreen"), "Evergreen");
+  assert.equal(formatVaultMonthLabel("bad-month"), "Evergreen");
+
+  const summary = buildVaultEditSummary(
+    {
+      title: "Strategy Oct",
+      url: "https://canva.com/old",
+      platform: "canva",
+      category: "strategy",
+      categoryLabel: "Strategy",
+      monthKey: "2026-10",
+    },
+    {
+      title: "Strategy Nov",
+      url: "https://canva.com/new",
+      platform: "drive",
+      category: "calendar",
+      categoryLabel: "Calendar",
+      monthKey: "2026-11",
+    },
+  );
+  assert.ok(summary.includes("link"), "diff summary must note link update");
+  assert.ok(summary.includes("Oct 2026 → Nov 2026"), "diff summary must note month change");
+  assert.ok(summary.includes("Strategy → Calendar"), "diff summary must note category change");
+
+  const twentyEntries = Array.from({ length: 20 }, (_, i) => ({
+    action: i === 0 ? "created" : "edited",
+    byUid: `u-${i}`,
+    byEmail: `u${i}@mft.com`,
+    byName: `User ${i}`,
+    byRole: "worker",
+    at: `2026-11-${String((i % 28) + 1).padStart(2, "0")}T10:00:00.000Z`,
+    summary: `Edit #${i}`,
+  }));
+  const capped = sanitizeVaultEditHistory(twentyEntries);
+  assert.equal(capped.length, VAULT_EDIT_HISTORY_LIMIT);
+  assert.equal(capped[0]?.summary, "Edit #5");
+  assert.equal(capped[capped.length - 1]?.summary, "Edit #19");
+
+  assert.equal(canWorkerDeleteVaultItem({ createdByUid: "worker-1" }, "worker-1"), true);
+  assert.equal(canWorkerDeleteVaultItem({ createdByUid: "worker-2" }, "worker-1", { email: "dev@mft.com", role: "developer" }), false);
+  assert.equal(canWorkerDeleteVaultItem({ createdByUid: "worker-2" }, "doaa-uid", { email: "doaa@mft.com" }), true);
+});
+
+test("smartSearchVaultItems handles EN typos, Arabic synonyms, platform/category/month filters accurately", () => {
+  const vaultItems: ProjectVaultItem[] = [
+    {
+      id: "v1",
+      projectId: "proj-silk",
+      projectName: "Silk Meadow",
+      clientName: "Silk Meadow Skincare",
+      platform: "drive",
+      category: "strategy",
+      categoryLabel: "Strategy",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Strategy Silk Meadow Nov",
+      url: "https://drive.google.com/file/d/silk-nov-strategy",
+      description: "Full Q4 campaign pillars and hooks",
+      tags: ["q4", "skincare"],
+      createdByUid: "u-doaa",
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+      createdByRole: "ops_admin",
+      updatedByUid: "u-doaa",
+      updatedByEmail: "doaa@mft.com",
+      updatedByName: "Doaa",
+      updatedByRole: "ops_admin",
+      editHistory: [],
+    },
+    {
+      id: "v2",
+      projectId: "proj-silk",
+      projectName: "Silk Meadow",
+      platform: "canva",
+      category: "mood-boards",
+      categoryLabel: "Mood Boards",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Silk Meadow Visual Mood Boards",
+      url: "https://www.canva.com/design/silk-moodboards",
+      description: "Photography & color direction",
+      tags: ["visuals"],
+      createdByUid: "u-worker",
+      createdByEmail: "omar@mft.com",
+      createdByName: "Omar",
+      createdByRole: "worker",
+      updatedByUid: "u-worker",
+      updatedByEmail: "omar@mft.com",
+      updatedByName: "Omar",
+      updatedByRole: "worker",
+      editHistory: [],
+    },
+    {
+      id: "v3",
+      projectId: "proj-67",
+      projectName: "67 Studio",
+      platform: "canva",
+      category: "references",
+      categoryLabel: "References",
+      monthKey: "evergreen",
+      monthLabel: "Evergreen",
+      title: "67 Studio Canva References Pack",
+      url: "https://www.canva.com/design/67-refs",
+      description: "Reels hooks and typography inspiration",
+      tags: ["reels"],
+      createdByUid: "u-gloria",
+      createdByEmail: "gloria@mft.com",
+      createdByName: "Gloria",
+      createdByRole: "ops_admin",
+      updatedByUid: "u-gloria",
+      updatedByEmail: "gloria@mft.com",
+      updatedByName: "Gloria",
+      updatedByRole: "ops_admin",
+      editHistory: [],
+    },
+    {
+      id: "v4",
+      projectId: "proj-arc",
+      projectName: "Arc",
+      platform: "drive",
+      category: "calendar",
+      categoryLabel: "Calendar",
+      monthKey: "2026-11",
+      monthLabel: "Nov 2026",
+      title: "Arc Content Calendar November",
+      url: "https://docs.google.com/spreadsheets/d/arc-nov-cal",
+      description: "Social media posting schedule",
+      tags: ["posts"],
+      createdByUid: "u-doaa",
+      createdByEmail: "doaa@mft.com",
+      createdByName: "Doaa",
+      createdByRole: "ops_admin",
+      updatedByUid: "u-doaa",
+      updatedByEmail: "doaa@mft.com",
+      updatedByName: "Doaa",
+      updatedByRole: "ops_admin",
+      editHistory: [],
+    },
+    {
+      id: "v5",
+      projectId: "proj-arc",
+      projectName: "Arc",
+      platform: "drive",
+      category: "references",
+      categoryLabel: "References",
+      monthKey: "2026-12",
+      monthLabel: "Dec 2026",
+      title: "Arc Drive References Folder",
+      url: "https://drive.google.com/drive/folders/arc-refs",
+      description: "Client brand photos and references",
+      tags: ["photos"],
+      createdByUid: "u-worker",
+      createdByEmail: "omar@mft.com",
+      createdByName: "Omar",
+      createdByRole: "worker",
+      updatedByUid: "u-worker",
+      updatedByEmail: "omar@mft.com",
+      updatedByName: "Omar",
+      updatedByRole: "worker",
+      editHistory: [],
+    },
+  ];
+
+  // Typo-tolerant EN queries
+  const typoStrategy = smartSearchVaultItems(vaultItems, "stratgey silk medow nov");
+  assert.equal(typoStrategy[0]?.item.id, "v1", '"stratgey silk medow nov" MUST rank "Strategy Silk Meadow Nov" #1');
+
+  const typoMood = smartSearchVaultItems(vaultItems, "canva moad boadrs");
+  assert.equal(typoMood[0]?.item.id, "v2", '"canva moad boadrs" MUST rank Canva Mood Boards #1');
+
+  const driveRef = smartSearchVaultItems(vaultItems, "drive ref");
+  assert.equal(driveRef[0]?.item.id, "v5", '"drive ref" MUST rank Google Drive References #1');
+
+  // Arabic queries (months + categories + platforms)
+  const arStratNov = smartSearchVaultItems(vaultItems, "استراتيجي نوفمبر");
+  assert.equal(arStratNov[0]?.item.id, "v1", '"استراتيجي نوفمبر" MUST rank Nov Strategy #1');
+
+  const arCalNov = smartSearchVaultItems(vaultItems, "كالندر نوفمبر");
+  assert.equal(arCalNov[0]?.item.id, "v4", '"كالندر نوفمبر" MUST rank Nov Calendar #1');
+
+  const arCanvaRef = smartSearchVaultItems(vaultItems, "كانفا ريفرنس");
+  assert.equal(arCanvaRef[0]?.item.id, "v3", '"كانفا ريفرنس" MUST rank Canva References #1');
+
+  // Hierarchical filters
+  const byProjectAndPlatform = smartSearchVaultItems(vaultItems, "", {
+    projectId: "proj-silk",
+    platform: "canva",
+  });
+  assert.deepEqual(byProjectAndPlatform.map((h) => h.item.id), ["v2"]);
+
+  const byMonthEvergreen = smartSearchVaultItems(vaultItems, "", { monthKey: "evergreen" });
+  assert.deepEqual(byMonthEvergreen.map((h) => h.item.id), ["v3"]);
+});
+
+test("Static Client Vault invariants: anti-spoofing attribution, zero serverTimestamp inside editHistory, and UI wiring", () => {
+  const vaultLib = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "projectVault.ts"), "utf8");
+  assert.ok(vaultLib.includes('collectionGroup(db, "vaultItems")'), "projectVault.ts must read globally via collectionGroup(db, 'vaultItems')");
+  assert.ok(
+    vaultLib.includes("createdByUid: byUid") &&
+      vaultLib.includes("createdByEmail: byEmail") &&
+      vaultLib.includes("updatedByUid: byUid") &&
+      vaultLib.includes("updatedByEmail: byEmail"),
+    "createWorkerVaultItem & updateWorkerVaultItem must stamp honest auth uid & lowercase email",
+  );
+  // Ensure editHistory entries use ISO strings, never serverTimestamp() inside arrays
+  const historyBlocks = vaultLib.match(/editHistory:\s*\[[^\]]*\]/g) ?? [];
+  assert.ok(historyBlocks.every((b) => !b.includes("serverTimestamp")), "editHistory array must NEVER contain serverTimestamp()");
+
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes("<ClientVaultPanel") && dashSrc.includes('label: "Client Vault"'), "DashboardApp must wire ClientVaultPanel and Client Vault nav tab");
+  assert.ok(dashSrc.includes("onOpenProjectVault="), "DashboardApp must wire project Client Vault shortcuts");
+
+  const panelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  assert.ok(panelSrc.includes("onOpenProjectVault") && panelSrc.includes("Client Data"), "TasksPanel must expose Client Data shortcut on project chips");
+
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskDetailDrawer.tsx"), "utf8");
+  assert.ok(drawerSrc.includes("onOpenProjectVault") && drawerSrc.includes("Client Data"), "TaskDetailDrawer must expose Client Data shortcut");
+
+  const cmdSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerCommandPalette.tsx"), "utf8");
+  assert.ok(cmdSrc.includes("Client Vault") && cmdSrc.includes("onOpenProjectVault"), "WorkerCommandPalette must expose Client Vault quick navigation");
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 10. Completed Tasks Archive & UX Declutter Regression Suite (#217)
+// ═══════════════════════════════════════════════════════════════════════════
+
+console.log("\n=== 10. Completed Tasks Archive & UX Declutter ===");
+
+test("partitionActiveAndArchivedTasks cleanly separates active stages vs completed preserving order", () => {
+  const sample: TaskRow[] = [
+    { id: "a1", title: "Assigned item", status: "assigned" },
+    { id: "c1", title: "Sherif completed", status: "completed" },
+    { id: "a2", title: "In progress item", status: "in-progress" },
+    { id: "c2", title: "Uppercase completed", status: "COMPLETED" },
+    { id: "a3", title: "AM Edit item", status: "edit" },
+    { id: "a4", title: "Review by Sherif item", status: "pending-approval" },
+    { id: "a5", title: "Missing status defaults assigned", status: undefined },
+  ];
+  const snapshot = sample.map((t) => t.id);
+  const { active, archived } = partitionActiveAndArchivedTasks(sample);
+
+  assert.deepEqual(
+    active.map((t) => t.id),
+    ["a1", "a2", "a3", "a4", "a5"],
+    "active must keep all non-completed stages in original order",
+  );
+  assert.deepEqual(
+    archived.map((t) => t.id),
+    ["c1", "c2"],
+    "archived must collect completed tasks (case-insensitive) in original order",
+  );
+  assert.deepEqual(sample.map((t) => t.id), snapshot, "input array must not be mutated");
+
+  // Empty & all-completed edge cases
+  const emptyRes = partitionActiveAndArchivedTasks([]);
+  assert.equal(emptyRes.active.length, 0);
+  assert.equal(emptyRes.archived.length, 0);
+
+  const allDone = partitionActiveAndArchivedTasks([
+    { id: "d1", title: "Finished 1", status: "completed" },
+    { id: "d2", title: "Finished 2", status: "completed" },
+  ]);
+  assert.equal(allDone.active.length, 0, "all-completed list yields 0 active tasks (triggers celebratory All caught up state)");
+  assert.equal(allDone.archived.length, 2, "all-completed list places all items in archived");
+});
+
+test("Search & project grouping stay accurate alongside partitionActiveAndArchivedTasks", () => {
+  const mixed: TaskRow[] = [
+    { id: "p1-active", title: "Hero Banner Active", projectId: "p1", status: "in-progress", assignedTo: "u1" },
+    { id: "p1-done", title: "Hero Banner Archived", projectId: "p1", status: "completed", assignedTo: "u1" },
+    { id: "p2-done", title: "Brand Guide Done", projectId: "p2", status: "completed", assignedTo: "u1" },
+  ];
+  const projs: ProjectRow[] = [
+    { id: "p1", name: "Alpha Project" },
+    { id: "p2", name: "Beta Project" },
+  ];
+
+  const searched = filterAndSortTasks(
+    mixed,
+    { ...DEFAULT_TASK_FILTERS, search: "hero banner" },
+    { uid: "u1", projects: projs },
+  );
+  const { active, archived } = partitionActiveAndArchivedTasks(searched);
+  assert.deepEqual(active.map((t) => t.id), ["p1-active"]);
+  assert.deepEqual(archived.map((t) => t.id), ["p1-done"]);
+
+  // Feeding only active tasks into groupTasksByProject hides projects that only have completed tasks,
+  // while buildProjectFilterSummaries still provides the full project completion percentage (50%).
+  const allFiltered = filterAndSortTasks(mixed, DEFAULT_TASK_FILTERS, { uid: "u1", projects: projs });
+  const partitionedAll = partitionActiveAndArchivedTasks(allFiltered);
+  const groups = groupTasksByProject(partitionedAll.active, projs, { allTasks: mixed });
+  assert.deepEqual(groups.map((g) => g.projectId), ["p1"], "only projects with active tasks appear in active groups");
+  assert.equal(groups[0]?.tasks.length, 1, "active group contains only active tasks");
+
+  const summaries = buildProjectFilterSummaries({ tasks: mixed, projects: projs, uid: "u1", scope: "all" });
+  const p1Summary = summaries.find((s) => s.id === "p1");
+  assert.equal(p1Summary?.completionRate, 50, "project summary progress bar still reflects full project completion (1/2 = 50%)");
+});
+
+test("Static UX declutter invariants across TasksPanel, TaskBoardView, TaskDetailDrawer, DashboardApp, PwaPushBanner, WorkerAiAssistant, globals.css", () => {
+  const panelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  assert.ok(panelSrc.includes("partitionActiveAndArchivedTasks"), "TasksPanel must partition active & archived tasks");
+  assert.ok(panelSrc.includes("Completed Archive") && panelSrc.includes("أرشيف المهام المكتملة"), "TasksPanel must render bilingual Completed Archive bar");
+  assert.ok(panelSrc.includes("Archive View"), "TasksPanel must render expanded Archive View when Archive status is selected");
+  assert.ok(panelSrc.includes("hideCompletedColumn"), "TasksPanel must hide empty Completed column on active Board view");
+  assert.ok(panelSrc.includes("filtersPopoverOpen"), "TasksPanel must consolidate secondary selects into Filters popover");
+
+  const boardSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskBoardView.tsx"), "utf8");
+  assert.ok(boardSrc.includes("hideCompletedColumn") && boardSrc.includes("xl:grid-cols-4"), "TaskBoardView must render clean 4-column active grid when hideCompletedColumn is true");
+
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskDetailDrawer.tsx"), "utf8");
+  assert.ok(
+    drawerSrc.includes("Overview &amp; Brief") && drawerSrc.includes("Submissions &amp; Edits") && drawerSrc.includes('id="task-drawer-tab-chat"'),
+    "TaskDetailDrawer must expose 3 crisp accessible tabs (Overview & Brief | Submissions & Edits | Chat)",
+  );
+
+  const pwaSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "PwaPushBanner.tsx"), "utf8");
+  assert.ok(pwaSrc.includes("mft.pwaBanner.snoozedUntil") && pwaSrc.includes("localStorage"), "PwaPushBanner must persist 7-day snooze in localStorage");
+
+  const aiSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerAiAssistant.tsx"), "utf8");
+  assert.ok(!aiSrc.includes("fixed bottom-20 right-4"), "WorkerAiAssistant must NOT render duplicate floating bottom-right FAB");
+  assert.ok(aiSrc.includes("voiceMenuOpen"), "WorkerAiAssistant must tuck voice toggles into compact Voice popover");
+
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes("mft-compact-strip") && dashSrc.includes("unread HR notice"), "DashboardApp must use sleek 1-line unread HR notices strip");
+  assert.ok(dashSrc.includes("requestsQuotasExpanded") && dashSrc.includes("Policy Quotas"), "DashboardApp Requests tab must collapse Policy Quotas by default");
+
+  const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
+  assert.ok(cssSrc.includes(".mft-compact-strip") && cssSrc.includes(".mft-archive-bar"), "globals.css must define .mft-compact-strip and .mft-archive-bar utilities");
 });
 
 console.log(`\nALL ${passed} WORKER TASKS UX TESTS PASSED!\n`);

@@ -25,6 +25,12 @@ export interface NotifyAdminsInput {
   actorName?: string;
   assignedByName?: string | null;
   assignedByEmail?: string | null;
+  taskStage?: "assigned" | "in-progress" | "edit" | "pending-approval" | "completed" | null;
+  workerNames?: string[] | null;
+  finishedAtIso?: string | null;
+  editsCount?: number | null;
+  editsPreview?: string | null;
+  returnedBySherif?: boolean | null;
   entityId?: string;
   projectId?: string;
   taskId?: string;
@@ -75,6 +81,16 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
     actorName: input.actorName ?? null,
     assignedByName: input.assignedByName ?? null,
     assignedByEmail: input.assignedByEmail ?? null,
+    ...(input.taskStage ? { taskStage: input.taskStage } : {}),
+    ...(Array.isArray(input.workerNames) && input.workerNames.length > 0
+      ? { workerNames: input.workerNames }
+      : {}),
+    ...(input.finishedAtIso ? { finishedAtIso: input.finishedAtIso } : {}),
+    ...(typeof input.editsCount === "number" ? { editsCount: input.editsCount } : {}),
+    ...(input.editsPreview ? { editsPreview: input.editsPreview } : {}),
+    ...(typeof input.returnedBySherif === "boolean"
+      ? { returnedBySherif: input.returnedBySherif }
+      : {}),
     entityId: input.entityId ?? null,
     projectId: input.projectId ?? null,
     taskId: input.taskId ?? null,

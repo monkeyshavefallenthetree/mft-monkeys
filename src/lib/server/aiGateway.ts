@@ -431,7 +431,8 @@ export async function callAiGateway(
 }
 
 /**
- * Extracts and strips an optional ```mft-actions ... ``` JSON block from an LLM reply.
+ * Extracts and strips an optional ```mft-actions ... ``` (or trailing ```json ... ```
+ * containing `actions`/`draft`/`drafts`) JSON block from an LLM reply.
  * Never throws on malformed LLM JSON.
  */
 export function extractMftActionsBlock(rawText: string): {
@@ -440,24 +441,46 @@ export function extractMftActionsBlock(rawText: string): {
 } {
   const text = String(rawText ?? "");
   const match = /```mft-actions\s*([\s\S]*?)```/i.exec(text);
-  if (!match) {
-    // Strip any truncated/unclosed trailing mft-actions fence cleanly
-    const strippedUnclosed = text.replace(/```mft-actions[\s\S]*$/i, "").trim();
-    return { reply: strippedUnclosed, parsed: null };
+  if (match) {
+    const reply = text.replace(/```mft-actions[\s\S]*?```/gi, "").trim();
+    try {
+      const parsed = JSON.parse(match[1].trim()) as {
+        actions?: unknown[];
+        draft?: unknown;
+        drafts?: unknown[];
+      };
+      if (parsed && typeof parsed === "object") {
+        return { reply, parsed };
+      }
+      return { reply, parsed: null };
+    } catch {
+      return { reply, parsed: null };
+    }
   }
 
-  const reply = text.replace(/```mft-actions[\s\S]*?```/gi, "").trim();
-  try {
-    const parsed = JSON.parse(match[1].trim()) as {
-      actions?: unknown[];
-      draft?: unknown;
-      drafts?: unknown[];
-    };
-    if (parsed && typeof parsed === "object") {
-      return { reply, parsed };
+  // Fallback: handle a trailing ```json ... ``` block ONLY if it carries actions/draft/drafts
+  const jsonFence = /```json\s*([\s\S]*?)```\s*$/i.exec(text);
+  if (jsonFence) {
+    try {
+      const parsed = JSON.parse(jsonFence[1].trim()) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        ("actions" in parsed || "draft" in parsed || "drafts" in parsed)
+      ) {
+        const reply = text.slice(0, jsonFence.index).trim();
+        return {
+          reply,
+          parsed: parsed as { actions?: unknown[]; draft?: unknown; drafts?: unknown[] },
+        };
+      }
+    } catch {
+      /* ignore non-action JSON block */
     }
-    return { reply, parsed: null };
-  } catch {
-    return { reply, parsed: null };
   }
+
+  // Strip any truncated/unclosed trailing mft-actions fence cleanly
+  const strippedUnclosed = text.replace(/```mft-actions[\s\S]*$/i, "").trim();
+  return { reply: strippedUnclosed, parsed: null };
 }

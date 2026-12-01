@@ -129,6 +129,14 @@ const {
   haveAssigneesChanged,
   buildTaskCreateAttribution,
   buildTaskReassignAttribution,
+  sanitizeHttpUrl,
+  sanitizeBriefItems,
+  getTaskBriefItems,
+  sanitizeSubmissions,
+  sanitizeTaskEdits,
+  isSherifEdit,
+  getUnresolvedSherifEdits,
+  getTaskEditsForSubmission,
 } = await import("../src/lib/worker/tasks.ts");
 
 const webPushRoute = await import("../src/app/api/web-push/route.ts");
@@ -1334,10 +1342,11 @@ await test("classifyAlert & resolveAlertAssignerName route task alerts (new & le
     destinationTab: "time",
   });
 
-  // 6) resolveAlertAssignerName extracts Doaa, Gloria, Super Admin, normalizes emails, and ignores generic placeholders
+  // 6) resolveAlertAssignerName extracts Doaa, Gloria, Sherif (canonical Super Admin), normalizes emails, and ignores generic placeholders
   assert.equal(resolveAlertAssignerName({ id: "x1", assignedByName: "Doaa" }, true), "Doaa");
   assert.equal(resolveAlertAssignerName({ id: "x2", assignedByName: "Gloria" }, true), "Gloria");
-  assert.equal(resolveAlertAssignerName({ id: "x3", assignedByName: "Super Admin" }, true), "Super Admin");
+  assert.equal(resolveAlertAssignerName({ id: "x3", assignedByName: "Super Admin" }, true), "Sherif");
+  assert.equal(resolveAlertAssignerName({ id: "x3b", assignedByEmail: "admin@mft.com" }, true), "Sherif");
   assert.equal(resolveAlertAssignerName({ id: "x4", assignedByEmail: "doaa@mft.com" }, true), "Doaa");
   assert.equal(resolveAlertAssignerName({ id: "x5", sentBy: "gloria@mft.com" }, true), "Gloria");
   assert.equal(resolveAlertAssignerName({ id: "x6", sentBy: "Doaa" }, true), "Doaa");
@@ -1607,7 +1616,7 @@ await test("resolveTaskActorRole & getTaskAssignerLabel match mft-admin contract
 
   assert.equal(formatEmailDisplayName("doaa@mft.com"), "Doaa");
   assert.equal(formatEmailDisplayName("gloria@mft.com"), "Gloria");
-  assert.equal(formatEmailDisplayName("admin@mft.com"), "Super Admin");
+  assert.equal(formatEmailDisplayName("admin@mft.com"), "Sherif");
   assert.equal(formatEmailDisplayName("ahmed.hassan@mft.com"), "Ahmed Hassan");
 
   // Priority: assignedByName -> formatted assignedByEmail -> createdByName -> formatted createdByEmail -> null
@@ -1621,7 +1630,11 @@ await test("resolveTaskActorRole & getTaskAssignerLabel match mft-admin contract
   );
   assert.equal(
     getTaskAssignerLabel({ assignedByEmail: "ADMIN@MFT.COM" }),
-    "Super Admin",
+    "Sherif",
+  );
+  assert.equal(
+    getTaskAssignerLabel({ assignedByName: "Super Admin" }),
+    "Sherif",
   );
   assert.equal(
     getTaskAssignerLabel({ createdByName: "Sara" }),
@@ -1707,6 +1720,170 @@ await test("buildTaskCreateAttribution & buildTaskReassignAttribution stamp lowe
   assert.ok(drawerSrc.includes("getTaskAssignerLabel(task)"), "TaskDetailDrawer must render getTaskAssignerLabel");
   assert.ok(drawerSrc.includes("Account: {task.accountName}"), "TaskDetailDrawer must render Account badge when present");
   assert.ok(drawerSrc.includes("email: workerEmail"), "TaskDetailDrawer must pass actor email to updateTask on assignee change");
+});
+
+/* ─────────────────── [10] 5-Stage Sherif Task Workflow, Brief & Strategy, Submissions & Checkpoint Notifications ─────────────────── */
+console.log("\n[10] 5-Stage Sherif Task Workflow, XSS-Safe Links, Edits by Sherif & Checkpoint Notifications");
+
+await test("sanitizeHttpUrl strictly allows http/https/bare domains and blocks javascript/data/vbscript/file XSS schemes", () => {
+  assert.equal(sanitizeHttpUrl("https://figma.com/file/abc"), "https://figma.com/file/abc");
+  assert.equal(sanitizeHttpUrl("http://example.com/brief"), "http://example.com/brief");
+  assert.equal(sanitizeHttpUrl("drive.google.com/file/d/123"), "https://drive.google.com/file/d/123");
+
+  assert.equal(sanitizeHttpUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeHttpUrl("  JaVaScRiPt:alert(document.cookie)"), null);
+  assert.equal(sanitizeHttpUrl("data:text/html,<script>alert(1)</script>"), null);
+  assert.equal(sanitizeHttpUrl("vbscript:msgbox(1)"), null);
+  assert.equal(sanitizeHttpUrl("file:///etc/passwd"), null);
+  assert.equal(sanitizeHttpUrl("blob:https://example.com/1"), null);
+  assert.equal(sanitizeHttpUrl(""), null);
+});
+
+await test("getTaskBriefItems prefers briefItems with legacy subtasks fallback, and submissions/edits match files & Sherif role accurately", () => {
+  const fromBrief = getTaskBriefItems({
+    briefItems: [
+      { id: "b1", title: "Campaign Brief", link: "https://docs.google.com/1", description: "Q4 brief" },
+      { id: "b2", title: "Bad Link Brief", link: "javascript:alert(1)" },
+    ],
+    subtasks: [{ id: "old1", title: "Legacy Subtask", completed: false }],
+  });
+  assert.equal(fromBrief.length, 2);
+  assert.equal(fromBrief[0]!.link, "https://docs.google.com/1");
+  assert.equal(fromBrief[1]!.link, undefined, "XSS link inside briefItems must be stripped");
+
+  const legacyFallback = getTaskBriefItems({
+    subtasks: [{ id: "old1", title: "Legacy Strategy", link: "figma.com/file/xyz", completed: true }],
+  });
+  assert.equal(legacyFallback.length, 1);
+  assert.equal(legacyFallback[0]!.title, "Legacy Strategy");
+  assert.equal(legacyFallback[0]!.link, "https://figma.com/file/xyz");
+
+  const cleanBrief = sanitizeBriefItems([{ title: "Valid", link: "https://mft.com/brief" }, { title: "   " }]);
+  assert.equal(cleanBrief.length, 1);
+
+  const subs = sanitizeSubmissions([
+    {
+      id: "sub-1",
+      title: "Reel V1 Final.mp4",
+      link: "https://drive.google.com/file/v1",
+      submittedByName: "Omar",
+      submittedAt: "2026-12-01T10:00:00.000Z",
+    },
+    {
+      id: "sub-2",
+      title: "Unsafe Link File",
+      link: "javascript:void(0)",
+      submittedAt: "2026-12-01T10:05:00.000Z",
+    },
+  ]);
+  assert.equal(subs.length, 2);
+  assert.equal(subs[0]!.submittedAt, "2026-12-01T10:00:00.000Z");
+  assert.equal(subs[1]!.link, undefined);
+
+  const edits = sanitizeTaskEdits([
+    {
+      id: "ed-1",
+      submissionId: "sub-1",
+      fileName: "Reel V1 Final.mp4",
+      fileLink: "https://drive.google.com/file/v1",
+      notes: "Trim first 2 seconds and brighten CTA",
+      byName: "Super Admin",
+      byEmail: "admin@mft.com",
+      byRole: "super_admin",
+      createdAt: "2026-12-01T11:00:00.000Z",
+      resolved: false,
+    },
+    {
+      id: "ed-2",
+      fileName: "reel v1 final.mp4",
+      notes: "Doaa copy tweak",
+      byName: "Doaa",
+      byEmail: "doaa@mft.com",
+      byRole: "ops_admin",
+      createdAt: "2026-12-01T11:10:00.000Z",
+      resolved: false,
+    },
+    {
+      id: "ed-3",
+      submissionId: "sub-1",
+      fileName: "Reel V1 Final.mp4",
+      notes: "Already fixed Sherif note",
+      byName: "Sherif",
+      byRole: "super_admin",
+      createdAt: "2026-12-01T11:20:00.000Z",
+      resolved: true,
+    },
+  ]);
+  assert.equal(edits.length, 3);
+  assert.equal(edits[0]!.byName, "Sherif", "Super Admin edit author must normalize to Sherif");
+  assert.equal(isSherifEdit(edits[0]!), true);
+  assert.equal(isSherifEdit(edits[1]!), false);
+
+  const mockTask = { id: "t-sherif", edits, submissions: subs, returnedBySherif: true };
+  const unresolvedSherif = getUnresolvedSherifEdits(mockTask);
+  assert.equal(unresolvedSherif.length, 1);
+  assert.equal(unresolvedSherif[0]!.id, "ed-1");
+
+  const fileMatches = getTaskEditsForSubmission(mockTask, subs[0]!);
+  assert.equal(fileMatches.length, 3, "Must match edits linked by submissionId AND case-insensitive fileName");
+});
+
+await test("Visual Checkpoint Notifications, ?task= deep-link hydration & 5-stage Sherif security invariants hold", () => {
+  const nowMs = cairoAtYmdMinutes("2026-12-01", 14 * 60).getTime();
+  const feed = buildWorkerNotificationFeed({
+    uid: "worker-1",
+    nowMs,
+    alerts: [
+      {
+        id: "chk-sherif-edits",
+        type: "task_edits_by_sherif",
+        taskId: "t-55",
+        taskStage: "edit",
+        assignedByName: "Doaa",
+        workerNames: ["Omar", "Sara"],
+        editsCount: 2,
+        editsPreview: "Reel V1: brighten CTA",
+        returnedBySherif: true,
+        title: "Edits by Sherif: Ramadan Campaign",
+        message: "Sherif requested 2 file edits",
+        sentBy: "Sherif",
+        isRead: false,
+        sentAt: { toDate: () => new Date(nowMs - 60_000) } as any,
+      },
+    ],
+    chatNotifications: [],
+  });
+  const item = feed.find((i) => i.sourceId === "chk-sherif-edits");
+  assert.ok(item);
+  assert.equal(item.category, "chat_tasks");
+  assert.equal(item.taskStage, "edit");
+  assert.equal(item.returnedBySherif, true);
+  assert.equal(item.editsCount, 2);
+  assert.deepEqual(item.workerNames, ["Omar", "Sara"]);
+  assert.equal(item.assignedByName, "Doaa");
+
+  const tasksLibSrc = fs.readFileSync(path.join(ROOT, "src", "lib", "worker", "tasks.ts"), "utf8");
+  assert.ok(tasksLibSrc.includes("delete payload.returnedBySherif") && tasksLibSrc.includes("delete payload.lastSherifReminderAt") && tasksLibSrc.includes("delete payload.sentToSherifReviewAt"), "tasks.ts must strip Sherif-only fields in updateTask");
+  assert.ok(tasksLibSrc.includes('payload.status.toLowerCase() === "completed"'), "tasks.ts updateTask must prevent workers from writing status: completed");
+
+  const panelSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TasksPanel.tsx"), "utf8");
+  assert.ok(panelSrc.includes('status: "edit"') && panelSrc.includes("submittedForEditAt: serverTimestamp()"), "TasksPanel must submit work to AM Edit stage with submittedForEditAt + finishedAt");
+  assert.ok(panelSrc.includes("Edits by Sherif") && panelSrc.includes("Brief &amp; Strategy"), "TasksPanel must surface Edits by Sherif and Brief & Strategy");
+  assert.ok(!panelSrc.includes('<option value="completed">Completed</option>'), "TasksPanel Edit modal must NEVER let workers pick editable Completed option");
+
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskDetailDrawer.tsx"), "utf8");
+  assert.ok(drawerSrc.includes("Edits by Sherif") && drawerSrc.includes("Mark Edit Done"), "TaskDetailDrawer must render Edits by Sherif banner with Mark Edit Done checkbox");
+  assert.ok(drawerSrc.includes("Task Submissions") && drawerSrc.includes("Brief &amp; Strategy"), "TaskDetailDrawer must render Task Submissions & Brief & Strategy sections");
+  assert.ok(drawerSrc.includes("Under Review by Sherif") && drawerSrc.includes("Approved &amp; Completed by Sherif"), "TaskDetailDrawer must render Sherif review & completion states");
+
+  const boardSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "TaskBoardView.tsx"), "utf8");
+  assert.ok(boardSrc.includes("AM Edit") && boardSrc.includes("Review by Sherif") && boardSrc.includes("workerDropAllowed: false"), "TaskBoardView must render 5 columns and disallow worker drop into Sherif/Completed");
+
+  const ncSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "WorkerNotificationCenter.tsx"), "utf8");
+  assert.ok(ncSrc.includes("Visual 5-Stage Checkpoint Stepper") && ncSrc.includes("item.taskStage") && ncSrc.includes("Edits by Sherif"), "WorkerNotificationCenter must render Visual 5-Stage Checkpoint Stepper Card");
+
+  const dashSrc = fs.readFileSync(path.join(ROOT, "src", "components", "worker", "DashboardApp.tsx"), "utf8");
+  assert.ok(dashSrc.includes('searchParams.get("task")'), "DashboardApp must hydrate initial ?task= query param on page load");
 });
 
 /* ─────────────────────────── Summary ─────────────────────────── */

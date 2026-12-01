@@ -34,12 +34,58 @@ export type WorkerRow = {
   [k: string]: unknown;
 };
 
+export type TaskWorkflowStage =
+  | "assigned"
+  | "in-progress"
+  | "edit"
+  | "pending-approval"
+  | "completed";
+
 export type Subtask = {
   id: string;
   title: string;
   description?: string;
   link?: string;
   completed: boolean;
+};
+
+/** Brief & Strategy item replacing legacy Subtasks (backward-compatible via getTaskBriefItems). */
+export type BriefStrategyItem = {
+  id: string;
+  title: string;
+  link?: string;
+  description?: string;
+  completed?: boolean;
+  createdByName?: string;
+  createdAt?: string;
+};
+
+/** Deliverable file/link submitted by a worker or Account Manager (ISO timestamps only — never serverTimestamp inside arrays). */
+export type TaskSubmissionItem = {
+  id: string;
+  title: string;
+  link?: string;
+  description?: string;
+  submittedByUid?: string;
+  submittedByName?: string;
+  submittedAt: string;
+};
+
+/** File-specific edit note logged by Sherif ("Edits by Sherif") or an Account Manager. */
+export type TaskEditItem = {
+  id: string;
+  submissionId?: string;
+  fileName: string;
+  fileLink?: string;
+  notes: string;
+  byUid?: string;
+  byEmail?: string;
+  byName: string;
+  byRole: string;
+  createdAt: string;
+  resolved?: boolean;
+  resolvedAt?: string;
+  resolvedByName?: string;
 };
 
 export type TaskActorRole = "super_admin" | "ops_admin" | "hr_admin" | "worker";
@@ -63,22 +109,208 @@ export type TaskAttributionActor = {
 
 export const ASSIGNMENT_HISTORY_LIMIT = 10;
 
+/**
+ * XSS-safe external URL validator allowing ONLY `http://` or `https://` links
+ * (explicitly rejecting `javascript:`, `data:`, `vbscript:`, `file:`, etc.).
+ */
+export function sanitizeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(?:javascript|data|vbscript|file|blob):/i.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  // Allow bare host/path (e.g. "figma.com/file/abc") only when there is no scheme colon before first slash
+  const firstSlash = trimmed.indexOf("/");
+  const head = firstSlash === -1 ? trimmed : trimmed.slice(0, firstSlash);
+  if (head.includes(":")) return null;
+  if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(head)) {
+    try {
+      const parsed = new URL(`https://${trimmed}`);
+      if (parsed.protocol === "https:") return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function sanitizeSubtask(st: Partial<Subtask>): Subtask {
   const item: Subtask = {
-    id: st.id || "st_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
-    title: (st.title || "").trim(),
+    id:
+      (typeof st.id === "string" && st.id.trim()) ||
+      "st_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
+    title: typeof st.title === "string" ? st.title.trim() : "",
     completed: Boolean(st.completed),
   };
-  const desc = (st.description || "").trim();
+  const desc = typeof st.description === "string" ? st.description.trim() : "";
   if (desc) item.description = desc;
-  const link = (st.link || "").trim();
-  if (link) item.link = link;
+  const safeLink = sanitizeHttpUrl(st.link);
+  if (safeLink) item.link = safeLink;
   return item;
 }
 
 export function sanitizeSubtasks(list?: Subtask[] | null): Subtask[] {
   if (!Array.isArray(list)) return [];
-  return list.map(sanitizeSubtask);
+  return list
+    .filter((s) => s && typeof s === "object")
+    .map(sanitizeSubtask)
+    .filter((s) => s.title.length > 0);
+}
+
+export function sanitizeBriefItem(raw: Partial<BriefStrategyItem>): BriefStrategyItem {
+  const item: BriefStrategyItem = {
+    id:
+      (typeof raw.id === "string" && raw.id.trim()) ||
+      "br_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
+    title: typeof raw.title === "string" ? raw.title.trim().slice(0, 200) : "",
+  };
+  const desc = typeof raw.description === "string" ? raw.description.trim().slice(0, 1200) : "";
+  if (desc) item.description = desc;
+  const safeLink = sanitizeHttpUrl(raw.link);
+  if (safeLink) item.link = safeLink;
+  if (typeof raw.completed === "boolean") item.completed = raw.completed;
+  const byName = typeof raw.createdByName === "string" ? raw.createdByName.trim().slice(0, 80) : "";
+  if (byName) item.createdByName = byName;
+  const createdAt = typeof raw.createdAt === "string" && raw.createdAt.trim() ? raw.createdAt.trim() : "";
+  if (createdAt) item.createdAt = createdAt;
+  return item;
+}
+
+export function sanitizeBriefItems(list?: Partial<BriefStrategyItem>[] | null): BriefStrategyItem[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((x) => x && typeof x === "object")
+    .map(sanitizeBriefItem)
+    .filter((x) => x.title.length > 0);
+}
+
+/**
+ * Reads `task.briefItems` with automatic backward-compatible fallback to legacy `task.subtasks`.
+ */
+export function getTaskBriefItems(task: Partial<TaskRow> | null | undefined): BriefStrategyItem[] {
+  if (!task) return [];
+  if (Array.isArray(task.briefItems) && task.briefItems.length > 0) {
+    return sanitizeBriefItems(task.briefItems);
+  }
+  if (Array.isArray(task.subtasks) && task.subtasks.length > 0) {
+    return sanitizeBriefItems(task.subtasks);
+  }
+  return [];
+}
+
+export function sanitizeSubmission(raw: Partial<TaskSubmissionItem>): TaskSubmissionItem {
+  const item: TaskSubmissionItem = {
+    id:
+      (typeof raw.id === "string" && raw.id.trim()) ||
+      "sub_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
+    title: typeof raw.title === "string" ? raw.title.trim().slice(0, 200) : "",
+    submittedAt:
+      typeof raw.submittedAt === "string" && raw.submittedAt.trim()
+        ? raw.submittedAt.trim()
+        : new Date().toISOString(),
+  };
+  const safeLink = sanitizeHttpUrl(raw.link);
+  if (safeLink) item.link = safeLink;
+  const desc = typeof raw.description === "string" ? raw.description.trim().slice(0, 1200) : "";
+  if (desc) item.description = desc;
+  if (typeof raw.submittedByUid === "string" && raw.submittedByUid.trim()) {
+    item.submittedByUid = raw.submittedByUid.trim();
+  }
+  if (typeof raw.submittedByName === "string" && raw.submittedByName.trim()) {
+    item.submittedByName = raw.submittedByName.trim().slice(0, 80);
+  }
+  return item;
+}
+
+export function sanitizeSubmissions(list?: Partial<TaskSubmissionItem>[] | null): TaskSubmissionItem[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((x) => x && typeof x === "object")
+    .map(sanitizeSubmission)
+    .filter((x) => x.title.length > 0);
+}
+
+export function sanitizeTaskEdit(raw: Partial<TaskEditItem>): TaskEditItem {
+  const byEmail = typeof raw.byEmail === "string" ? raw.byEmail.trim().toLowerCase() : "";
+  const byRole = typeof raw.byRole === "string" && raw.byRole.trim() ? raw.byRole.trim() : "ops_admin";
+  const rawName = typeof raw.byName === "string" ? raw.byName.trim() : "";
+  const byName =
+    byRole === "super_admin" || byEmail === "admin@mft.com"
+      ? "Sherif"
+      : rawName || formatEmailDisplayName(byEmail) || "Account Manager";
+
+  const item: TaskEditItem = {
+    id:
+      (typeof raw.id === "string" && raw.id.trim()) ||
+      "ed_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7),
+    fileName: typeof raw.fileName === "string" ? raw.fileName.trim().slice(0, 180) : "",
+    notes: typeof raw.notes === "string" ? raw.notes.trim().slice(0, 1200) : "",
+    byName,
+    byRole,
+    createdAt:
+      typeof raw.createdAt === "string" && raw.createdAt.trim()
+        ? raw.createdAt.trim()
+        : new Date().toISOString(),
+    resolved: Boolean(raw.resolved),
+  };
+  if (typeof raw.submissionId === "string" && raw.submissionId.trim()) {
+    item.submissionId = raw.submissionId.trim();
+  }
+  const safeFileLink = sanitizeHttpUrl(raw.fileLink);
+  if (safeFileLink) item.fileLink = safeFileLink;
+  if (typeof raw.byUid === "string" && raw.byUid.trim()) item.byUid = raw.byUid.trim();
+  if (byEmail) item.byEmail = byEmail;
+  if (typeof raw.resolvedAt === "string" && raw.resolvedAt.trim()) item.resolvedAt = raw.resolvedAt.trim();
+  if (typeof raw.resolvedByName === "string" && raw.resolvedByName.trim()) {
+    item.resolvedByName = raw.resolvedByName.trim().slice(0, 80);
+  }
+  return item;
+}
+
+export function sanitizeTaskEdits(list?: Partial<TaskEditItem>[] | null): TaskEditItem[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((x) => x && typeof x === "object")
+    .map(sanitizeTaskEdit)
+    .filter((x) => x.fileName.length > 0 && x.notes.length > 0);
+}
+
+export function isSherifEdit(edit: Partial<TaskEditItem> | null | undefined): boolean {
+  if (!edit) return false;
+  const role = String(edit.byRole || "").toLowerCase();
+  const email = String(edit.byEmail || "").toLowerCase();
+  const name = String(edit.byName || "").toLowerCase();
+  return role === "super_admin" || email === "admin@mft.com" || name === "sherif" || name === "super admin";
+}
+
+export function getUnresolvedSherifEdits(task: Partial<TaskRow> | null | undefined): TaskEditItem[] {
+  if (!task || !Array.isArray(task.edits)) return [];
+  return sanitizeTaskEdits(task.edits).filter((e) => !e.resolved && isSherifEdit(e));
+}
+
+export function getTaskEditsForSubmission(
+  task: Partial<TaskRow> | null | undefined,
+  submission: Partial<TaskSubmissionItem>,
+): TaskEditItem[] {
+  if (!task || !Array.isArray(task.edits)) return [];
+  const all = sanitizeTaskEdits(task.edits);
+  const subId = (submission.id || "").trim();
+  const subTitle = (submission.title || "").trim().toLowerCase();
+  return all.filter((e) => {
+    if (subId && e.submissionId && e.submissionId === subId) return true;
+    if (subTitle && e.fileName.trim().toLowerCase() === subTitle) return true;
+    return false;
+  });
 }
 
 export type TaskRow = {
@@ -101,8 +333,25 @@ export type TaskRow = {
   assignedAt?: Timestamp | Date | string | null;
   startedAt?: Timestamp;
   submittedForApprovalAt?: Timestamp;
+  submittedForEditAt?: Timestamp;
+  sentToSherifReviewAt?: Timestamp;
+  sentToSherifByName?: string | null;
+  lastSherifReminderAt?: Timestamp;
+  finishedAt?: Timestamp;
+  finishedByUid?: string | null;
+  finishedByName?: string | null;
+  returnedBySherif?: boolean;
+  sherifReviewedAt?: Timestamp;
+  sherifReviewedBy?: string | null;
   rejectionReason?: string;
+  /** Primary Brief & Strategy list (replaces legacy `subtasks`). */
+  briefItems?: BriefStrategyItem[];
+  /** Legacy subtasks array (read via `getTaskBriefItems` fallback). */
   subtasks?: Subtask[];
+  /** Deliverable files/links submitted by workers/AMs. */
+  submissions?: TaskSubmissionItem[];
+  /** File-specific edit requests logged by Sherif or AMs. */
+  edits?: TaskEditItem[];
   createdBy?: string;
   createdByEmail?: string | null;
   createdByName?: string;
@@ -196,7 +445,7 @@ const ACCOUNT_MANAGER_EMAILS = new Set([
 ]);
 
 const CANONICAL_EMAIL_NAMES: Record<string, string> = {
-  "admin@mft.com": "Super Admin",
+  "admin@mft.com": "Sherif",
   "doaa@mft.com": "Doaa",
   "gloria@mft.com": "Gloria",
   "hr@mft.com": "HR Admin",
@@ -255,12 +504,19 @@ export function getTaskAssignerLabel(
   task: Partial<TaskRow> | null | undefined,
 ): string | null {
   if (!task) return null;
+  const normalizeCanonical = (raw: string): string => {
+    const low = raw.trim().toLowerCase();
+    if (low === "super admin" || low === "admin" || low === "mft admin" || low === "sherif") {
+      return "Sherif";
+    }
+    return raw.trim();
+  };
   const assignedByName = typeof task.assignedByName === "string" ? task.assignedByName.trim() : "";
-  if (assignedByName) return assignedByName;
+  if (assignedByName) return normalizeCanonical(assignedByName);
   const fromAssignedEmail = formatEmailDisplayName(task.assignedByEmail);
   if (fromAssignedEmail) return fromAssignedEmail;
   const createdByName = typeof task.createdByName === "string" ? task.createdByName.trim() : "";
-  if (createdByName) return createdByName;
+  if (createdByName) return normalizeCanonical(createdByName);
   const fromCreatedEmail = formatEmailDisplayName(task.createdByEmail);
   if (fromCreatedEmail) return fromCreatedEmail;
   return null;
@@ -502,6 +758,7 @@ export async function createTask(
     startDate?: Date | null;
     dueDate?: Date | null;
     photo?: string | null;
+    briefItems?: BriefStrategyItem[];
     subtasks?: Subtask[];
     createdBy: string;
     createdByName: string;
@@ -523,6 +780,11 @@ export async function createTask(
     assignedWorkerName: resolvedWorkerName,
   });
 
+  const cleanBriefItems = sanitizeBriefItems(
+    data.briefItems && data.briefItems.length > 0 ? data.briefItems : data.subtasks,
+  );
+  const cleanLegacySubtasks = sanitizeSubtasks(data.subtasks);
+
   const payload: Record<string, unknown> = {
     title: data.title.trim(),
     description: data.description.trim(),
@@ -536,7 +798,10 @@ export async function createTask(
     status: "assigned",
     startDate: data.startDate ?? null,
     dueDate: data.dueDate ?? null,
-    subtasks: data.subtasks || [],
+    briefItems: cleanBriefItems,
+    subtasks: cleanLegacySubtasks,
+    submissions: [],
+    edits: [],
     ...attribution,
     createdAt: serverTimestamp(),
     assignedAt: serverTimestamp(),
@@ -579,11 +844,13 @@ export async function createTask(
       isRead: false,
       hasPenalty: false,
       taskId: docRef.id,
+      taskStage: "assigned",
       ...(data.projectId ? { projectId: data.projectId } : {}),
       ...(data.projectName ? { projectName: data.projectName } : {}),
       assignedByName: actorLabel,
       ...(attribution.assignedByEmail ? { assignedByEmail: attribution.assignedByEmail } : {}),
       assignedByRole: attribution.assignedByRole,
+      workerNames: resolvedWorkerName && resolvedWorkerName !== "Unassigned" ? [resolvedWorkerName] : [],
       createdAt: serverTimestamp(),
       sentAt: serverTimestamp(),
       sentBy: actorLabel,
@@ -635,11 +902,24 @@ export async function updateTask(
     updatedAt: serverTimestamp(),
   };
 
-  // Never allow client updates to overwrite immutable createdBy* fields
+  // Never allow client updates to overwrite immutable createdBy* or Sherif-only review/approval fields
   delete payload.createdBy;
   delete payload.createdByEmail;
   delete payload.createdByName;
   delete payload.createdByRole;
+  delete payload.approvedAt;
+  delete payload.approvedBy;
+  delete payload.approvedByEmail;
+  delete payload.returnedBySherif;
+  delete payload.sherifReviewedAt;
+  delete payload.sherifReviewedBy;
+  delete payload.sentToSherifReviewAt;
+  delete payload.sentToSherifByName;
+  delete payload.lastSherifReminderAt;
+  // Workers in the worker portal can NEVER mark a task "completed" (ONLY Sherif / super_admin in Admin Portal)
+  if (typeof payload.status === "string" && payload.status.toLowerCase() === "completed") {
+    delete payload.status;
+  }
 
   if (reassign?.actor?.uid) {
     const prevIds = reassign.prevTask ? getTaskAssigneeIds(reassign.prevTask) : undefined;
