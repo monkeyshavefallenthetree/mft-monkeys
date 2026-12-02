@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { Auth } from "firebase/auth";
 import type { Firestore } from "firebase/firestore";
 import { loadProjects, sanitizeHttpUrl, type ProjectRow } from "@/lib/worker/tasks";
 import { getProjectAccent } from "@/lib/worker/taskFilters";
 import { cairoYmd } from "@/lib/worker/cairoTime";
 import { toast, confirmDialog } from "@/lib/worker/feedback";
+import CanvaImportModal from "@/components/worker/CanvaImportModal";
 import {
   VAULT_CATEGORY_PRESETS,
   VAULT_PLATFORM_LIST,
@@ -26,6 +28,7 @@ import {
 
 export interface ClientVaultPanelProps {
   db: Firestore;
+  auth?: Auth;
   uid: string;
   workerName: string;
   workerEmail: string;
@@ -63,8 +66,31 @@ function defaultCairoMonthKey(): string {
 
 const CUSTOM_CATEGORY_VALUE = "__custom__";
 
+function formatCanvaCallbackError(code: string): string {
+  switch (code) {
+    case "access_denied":
+      return "Canva authorization was cancelled. Click Connect Canva Account to try again.";
+    case "missing_state":
+    case "state_mismatch":
+    case "state_expired":
+    case "invalid_state":
+    case "invalid_callback":
+    case "oauth_failed":
+      return "Your Canva sign-in session expired or did not match. Please try connecting again.";
+    case "not_configured":
+      return "Canva Connect OAuth credentials are not configured on this server yet.";
+    case "api_inactive_or_credits":
+      return "Canva API access or A P SCH API credits are inactive for this integration.";
+    case "unauthorized":
+      return "Canva rejected the authorization token. Please try connecting again.";
+    default:
+      return `Canva connection failed (${code}). Please try again.`;
+  }
+}
+
 export default function ClientVaultPanel({
   db,
+  auth,
   uid,
   workerName,
   workerEmail,
@@ -86,6 +112,39 @@ export default function ClientVaultPanel({
   const [selectedMonth, setSelectedMonth] = useState<string>("all");
   const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+
+  // Canva Connect Importer Modal state
+  const [canvaModalOpen, setCanvaModalOpen] = useState(false);
+  const [canvaOAuthError, setCanvaOAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const canvaParam = url.searchParams.get("canva");
+    const canvaErrorParam = url.searchParams.get("canva_error");
+    if (!canvaParam && !canvaErrorParam) return;
+
+    url.searchParams.delete("canva");
+    url.searchParams.delete("canva_error");
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (canvaParam === "connected") {
+        setCanvaOAuthError(null);
+        setCanvaModalOpen(true);
+        toast.success("Canva account connected! Select designs to import.");
+      } else if (canvaErrorParam) {
+        setCanvaOAuthError(formatCanvaCallbackError(canvaErrorParam));
+        setCanvaModalOpen(true);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Consume external project jump cleanly without sync setState in useEffect
   const [appliedInitialProject, setAppliedInitialProject] = useState<string | null>(null);
@@ -812,29 +871,57 @@ export default function ClientVaultPanel({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={openCreateModal}
-            disabled={!isApprovedWorker}
-            title={
-              isApprovedWorker
-                ? "Add a Canva, Google Drive, Figma, or client resource link"
-                : "Available after account approval"
-            }
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-all hover:bg-red-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-          >
-            <svg
-              className="h-4 w-4"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth={2.2}
-              aria-hidden
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!isApprovedWorker) {
+                  toast.warning(
+                    "Your account must be approved before importing links from Canva.",
+                  );
+                  return;
+                }
+                setCanvaOAuthError(null);
+                setCanvaModalOpen(true);
+              }}
+              disabled={!isApprovedWorker}
+              title={
+                isApprovedWorker
+                  ? "Browse or search Canva designs & folders and import directly to Client Vault"
+                  : "Available after account approval"
+              }
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00C4CC] to-[#7D2AE8] px-3.5 py-2.5 text-xs font-bold text-white shadow-sm transition-all hover:opacity-95 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
             >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-            </svg>
-            <span>+ Add Link / Data</span>
-          </button>
+              <span className="flex h-4 w-4 items-center justify-center rounded-full bg-white/20 text-[10px] font-black">
+                C
+              </span>
+              <span>Import from Canva</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openCreateModal}
+              disabled={!isApprovedWorker}
+              title={
+                isApprovedWorker
+                  ? "Add a Canva, Google Drive, Figma, or client resource link"
+                  : "Available after account approval"
+              }
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-all hover:bg-red-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+            >
+              <svg
+                className="h-4 w-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2.2}
+                aria-hidden
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+              </svg>
+              <span>+ Add Link / Data</span>
+            </button>
+          </div>
         </div>
 
         {/* Hero Smart Search Input */}
@@ -1385,6 +1472,26 @@ export default function ClientVaultPanel({
           </div>
         )}
       </dialog>
+
+      <CanvaImportModal
+        open={canvaModalOpen}
+        onClose={() => {
+          setCanvaModalOpen(false);
+          setCanvaOAuthError(null);
+        }}
+        db={db}
+        auth={auth}
+        uid={uid}
+        workerName={workerName}
+        workerEmail={workerEmail}
+        workerRole={workerRole}
+        isApprovedWorker={isApprovedWorker}
+        projects={projectOptions}
+        initialProjectId={selectedProjectId}
+        existingVaultItems={items}
+        oauthBannerError={canvaOAuthError}
+        onClearOAuthBannerError={() => setCanvaOAuthError(null)}
+      />
     </section>
   );
 }

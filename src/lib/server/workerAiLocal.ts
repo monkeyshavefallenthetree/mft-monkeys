@@ -99,7 +99,18 @@ export function generateWorkerLocalReply(
   }
 
   // 0b. Update Own Task Status (strictly "in-progress" or "edit" [AM Edit] — NEVER "completed")
-  const statusDraft = parseUpdateOwnTaskStatusDraft(text, ctx.tasks.items);
+  const allSelfTasks = ctx.fullData?.tasks ?? ctx.tasks.items;
+  const openSelfTaskSummaries = allSelfTasks
+    .filter((tk) => tk.status !== "completed")
+    .map((tk) => ({
+      id: tk.id,
+      title: tk.title,
+      status: tk.status,
+      priority: tk.priority,
+      dueDate: tk.dueDate,
+      projectName: tk.projectName,
+    }));
+  const statusDraft = parseUpdateOwnTaskStatusDraft(text, openSelfTaskSummaries);
   if (statusDraft) {
     const isSubmit = statusDraft.nextStatus === "edit";
     const reply = egy
@@ -323,6 +334,77 @@ export function generateWorkerLocalReply(
     };
   }
 
+  // 5b. Client Data Vault (Canva, Drive, Figma, Strategies, Calendars, Mood Boards, References)
+  if (
+    /(client\s*vault|client\s*data|vault|canva|google\s*drive|\bdrive\b|figma|notion|loom|mood\s*board|brand\s*kit|content\s*calendar|strategy\s+link|بيانات\s+العملاء|ملفات\s+العملاء|ملفات\s+وبيانات|خزنة|كانفا|درايف|فيجما|نوشن|مود\s*بورد|كاليندر|كالندر|استراتيجي|ريفرنس)/i.test(
+      text,
+    )
+  ) {
+    const topProjNames = ctx.projects.slice(0, 5).map((p) => p.name);
+    const projHintAr =
+      topProjNames.length > 0 ? `\n- المشاريع المتاحة: **${topProjNames.join(" · ")}**.` : "";
+    const projHintEn =
+      topProjNames.length > 0 ? `\n- Available projects: **${topProjNames.join(" · ")}**.` : "";
+    return {
+      reply: egy
+        ? `تقدر توصل لكل روابط **ملفات وبيانات العملاء (Client Vault)** — كانفا، جوجل درايف، فيجما، الاستراتيجي، الكالندر، المود بورد والريفرنس — فورًا من تبويب **Client Vault** بالبحث الذكي بالعربي أو الإنجليزي.${projHintAr}`
+        : ar
+          ? `يمكنك الوصول إلى جميع روابط **ملفات وبيانات العملاء (Client Vault)** — Canva وGoogle Drive وFigma والاستراتيجيات والكالندر والمراجع — مباشرة من تبويب **Client Vault** مع البحث الذكي.${projHintAr}`
+          : `You can access all team **Client Data Vault** links (Canva boards, Google Drive folders, Figma files, Strategies, Calendars, Mood Boards, and References) right inside the **Client Vault** tab with smart EN/AR search.${projHintEn}`,
+      actions: [
+        { type: "switch_tab", tab: "vault", label: ar ? "فتح ملفات العملاء (Client Vault)" : "Open Client Vault" },
+        { type: "switch_tab", tab: "tasks", label: ar ? "مهامي" : "My Tasks" },
+      ],
+    };
+  }
+
+  // 5c. Edits by Sherif & AM Edit stage tasks
+  if (
+    /(edits?\s+by\s+sherif|returned\s+by\s+sherif|sherif\s+edits?|am\s+edit|(?:تعديلات|تعديل|ملاحظات)\s+(?:من\s+)?شريف|راجعت?\s+من\s+شريف|تعديلات\s+مطلوبة|في\s+مرحلة\s+التعديل)/i.test(
+      text,
+    )
+  ) {
+    const editTasks = (ctx.fullData?.tasks ?? []).filter(
+      (tk) => tk.status === "edit" || tk.returnedBySherif || tk.unresolvedSherifEditsCount > 0,
+    );
+    if (editTasks.length === 0) {
+      return {
+        reply: egy
+          ? "✅ ممتاز! ما عندكش أي مهام عليها **تعديلات من شريف (Edits by Sherif)** أو معلّقة في مرحلة **AM Edit** حاليًا."
+          : ar
+            ? "✅ لا توجد لديك مهام عليها **تعديلات من شريف** أو في مرحلة **AM Edit** حاليًا."
+            : "✅ Great news — you have **0 tasks** with open **Edits by Sherif** or in the **AM Edit** stage right now.",
+        actions: [{ type: "switch_tab", tab: "tasks", label: ar ? "عرض مهامي" : "View My Tasks" }],
+      };
+    }
+
+    const lines = editTasks.slice(0, 6).map((tk) => {
+      const openNotes = tk.edits
+        .filter((e) => !e.resolved)
+        .slice(0, 2)
+        .map((e) => `${e.fileName ? `[${e.fileName}] ` : ""}${e.notes}`)
+        .join(" | ");
+      const noteText = openNotes || tk.rejectionReason || "";
+      return `- **${tk.title}**${tk.projectName ? ` (${tk.projectName})` : ""} · ${tk.returnedBySherif ? "Edits by Sherif" : "AM Edit"}${noteText ? `: ${noteText.slice(0, 140)}` : ""}`;
+    });
+
+    return {
+      reply: ar
+        ? `**مهامك التي عليها تعديلات (${editTasks.length}):**\n${lines.join("\n")}\n\nافتح المهمة من الأسفل، راجع تبويب **Submissions & Edits**، ارفع النسخة المحدّثة (V2)، واضغط **Submit Updated Edits to AM**.`
+        : `**Your Tasks in AM Edit / Edits by Sherif (${editTasks.length}):**\n${lines.join("\n")}\n\nOpen the task below, check **Submissions & Edits**, upload updated V2 links, and click **Submit Updated Edits to AM**.`,
+      actions: [
+        { type: "switch_tab", tab: "tasks", label: ar ? "فتح مهامي" : "Open My Tasks" },
+        ...editTasks.slice(0, 2).map(
+          (tk): WorkerAiAction => ({
+            type: "open_task",
+            taskId: tk.id,
+            label: tk.title.slice(0, 32),
+          }),
+        ),
+      ],
+    };
+  }
+
   // 6. My Tasks & submitting tasks
   if (/(task|todo|deadline|submit|approval|assign|مهام|مهمة|تاسك|تاسكات|تسليم|المطلوب|شغلي)/i.test(text)) {
     const t = ctx.tasks;
@@ -352,15 +434,15 @@ export function generateWorkerLocalReply(
 
     return {
       reply: ar
-        ? `**ملخص مهامك الشخصية:**\n- مفتوحة: **${t.openCount}** (قيد التنفيذ: ${t.inProgressCount} · مراجعة شريف: ${t.pendingApprovalCount}) · مكتملة: **${t.completedCount}**.\n\n**أهم مهامك الحالية:**\n${taskLines}\n\nلتسليم أي مهمة بعد الانتهاء، افتحها وأضف ملفاتك في **Task Submissions** ثم اضغط **Submit to AM Edit**.`
-        : `**Your Tasks Summary:**\n- Open: **${t.openCount}** (In progress: ${t.inProgressCount} · Review by Sherif: ${t.pendingApprovalCount}) · Completed: **${t.completedCount}**.\n\n**Top Open Tasks:**\n${taskLines}\n\nTo submit a finished task, open it, add your links in **Task Submissions**, and click **Submit to AM Edit**.`,
+        ? `**ملخص مهامك الشخصية:**\n- مفتوحة: **${t.openCount}** (قيد التنفيذ: ${t.inProgressCount} · تعديلات AM Edit: ${t.editCount}${t.returnedBySherifCount > 0 ? ` — منها ${t.returnedBySherifCount} بتعديلات شريف` : ""} · مراجعة شريف: ${t.pendingApprovalCount}) · مكتملة: **${t.completedCount}**.\n\n**أهم مهامك الحالية:**\n${taskLines}\n\nلتسليم أي مهمة بعد الانتهاء، افتحها وأضف ملفاتك في **Task Submissions** ثم اضغط **Submit to AM Edit**.`
+        : `**Your Tasks Summary:**\n- Open: **${t.openCount}** (In progress: ${t.inProgressCount} · AM Edit: ${t.editCount}${t.returnedBySherifCount > 0 ? ` — ${t.returnedBySherifCount} with Edits by Sherif` : ""} · Review by Sherif: ${t.pendingApprovalCount}) · Completed: **${t.completedCount}**.\n\n**Top Open Tasks:**\n${taskLines}\n\nTo submit a finished task, open it, add your links in **Task Submissions**, and click **Submit to AM Edit**.`,
       actions: taskActions,
     };
   }
 
-  // 7. Shift clock-in / clock-out / external mission / shift timer
+  // 7. Shift clock-in / clock-out / external mission / shift timer / safe office PIN usage
   if (
-    /(shift|clock[\s-]?in|clock[\s-]?out|start|mission|wifi|wi-fi|geofence|remaining|hours?|timer|شيفت|حضور|انصراف|ابدأ|بداية|مأمورية|مامورية|واي\s*فاي|متبقي|الساعات|ساعات)/i.test(
+    /(shift|clock[\s-]?in|clock[\s-]?out|start|mission|wifi|wi-fi|geofence|office\s*pin|remaining|hours?|timer|شيفت|حضور|انصراف|ابدأ|بداية|مأمورية|مامورية|واي\s*فاي|كود\s+(?:حضور\s+)?المكتب|متبقي|الساعات|ساعات)/i.test(
       text,
     )
   ) {

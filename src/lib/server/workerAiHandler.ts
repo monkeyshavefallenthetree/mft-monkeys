@@ -10,7 +10,8 @@
  * 4. Pre-LLM input guard (`checkWorkerInputGuard`) blocks restricted queries BEFORE loading
  *    context or calling any external LLM.
  * 5. Self-only context (`loadWorkerAiContext`) strictly scoped to `auth.uid`.
- * 6. Multi-provider free AI gateway (`callAiGateway`) with seamless deterministic local fallback.
+ * 6. Multi-provider free AI gateway (`callAiGatewayWithTools`) with native self-scoped read tools
+ *    and seamless deterministic local fallback.
  * 7. Post-LLM output guardrail & strict action whitelist (`sanitizeWorkerOutput`).
  * 8. Never exposes admin env details, API keys, or internal provider error traces to workers.
  */
@@ -18,7 +19,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cairoYmd } from "@/lib/worker/cairoTime";
 import {
-  callAiGateway,
+  callAiGatewayWithTools,
   extractMftActionsBlock,
   type AiChatMessage,
 } from "./aiGateway";
@@ -30,6 +31,10 @@ import {
   buildWorkerSystemPrompt,
   loadWorkerAiContext,
 } from "./workerAiContext";
+import {
+  WORKER_AI_TOOLS,
+  createWorkerToolExecutor,
+} from "./workerAiTools";
 import {
   checkWorkerInputGuard,
   sanitizeWorkerDrafts,
@@ -116,6 +121,7 @@ export function checkWorkerRateLimit(
 
 const VALID_TABS = new Set<WorkerTabId>([
   "tasks",
+  "vault",
   "time",
   "alerts",
   "exceptions",
@@ -284,22 +290,41 @@ export async function handleWorkerAiRequest(
   // 5. Load strictly self-scoped context for verified auth.uid
   const ctx = await loadWorkerAiContext(auth, currentTab, { fetchImpl, env, nowMs });
 
-  // 6. Try free AI gateway chain (custom -> opencode -> groq -> gemini -> openrouter)
+  // 6. Try free AI gateway chain WITH native self-scoped read tools (custom -> opencode -> gemini -> groq -> openrouter)
   const systemPrompt = buildWorkerSystemPrompt(ctx, { dialect, voiceMode });
   const messages: AiChatMessage[] = [...safeHistory, { role: "user", content: message }];
-  const gw = await callAiGateway(
+  const executeTool = createWorkerToolExecutor({
+    ctx,
+    auth,
+    deps: { fetchImpl, env },
+  });
+  const gw = await callAiGatewayWithTools(
     {
       systemPrompt,
       messages,
-      maxTokens: 1000,
-      temperature: 0.3,
+      tools: WORKER_AI_TOOLS,
+      executeTool,
+      maxToolRounds: 3,
+      maxTokens: 1500,
+      temperature: 0.25,
       profile: "worker",
     },
     { fetchImpl, env },
   );
 
+  // Use ALL own tasks (from fullData) so status updates work on any of the worker's own tasks (not just top 12)
+  const ownOpenTaskSummaries = ctx.fullData.tasks
+    .filter((t) => t.status !== "completed")
+    .map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      priority: t.priority,
+      dueDate: t.dueDate,
+      projectName: t.projectName,
+    }));
   const tasksById = new Map(
-    ctx.tasks.items.map((item) => [item.id, { title: item.title, projectName: item.projectName }]),
+    ctx.fullData.tasks.map((item) => [item.id, { title: item.title, projectName: item.projectName }]),
   );
   const draftSanitizeCtx = {
     projects: ctx.projects,
@@ -322,7 +347,7 @@ export async function handleWorkerAiRequest(
       const repDraft = parsePersonalReportDraft(message);
       if (repDraft) fallbackCandidates.push(repDraft);
 
-      const statusDraft = parseUpdateOwnTaskStatusDraft(message, ctx.tasks.items);
+      const statusDraft = parseUpdateOwnTaskStatusDraft(message, ownOpenTaskSummaries);
       if (statusDraft) fallbackCandidates.push(statusDraft);
 
       const excRes = parseCreateExceptionDraft(message, ctx.todayCairoYmd);

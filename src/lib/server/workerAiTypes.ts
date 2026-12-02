@@ -7,7 +7,7 @@
  * draft pending exception requests (`status: "pending"`), and generate personal-only reports.
  */
 
-export type WorkerTabId = "tasks" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
+export type WorkerTabId = "tasks" | "vault" | "time" | "alerts" | "exceptions" | "expenses" | "profile";
 
 export type WorkerVoiceDialect = "ar-EG" | "ar-SA" | "en-US";
 

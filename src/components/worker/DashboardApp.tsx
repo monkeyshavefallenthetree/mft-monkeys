@@ -3917,6 +3917,7 @@ export default function DashboardApp() {
         {tab === "vault" && (
           <ClientVaultPanel
             db={firebaseClient.db}
+            auth={firebaseClient.auth}
             uid={uid}
             workerName={
               `${profile.firstName ?? ""} ${profile.lastName ?? ""}`.trim() ||
@@ -6146,7 +6147,7 @@ export default function DashboardApp() {
           workerEmail={firebaseClient.auth.currentUser?.email || profile.email || ""}
           workerRole={profile.role}
           workerDepartment={profile.department}
-          currentTab={tab === "vault" ? "tasks" : tab}
+          currentTab={tab}
           onShift={onShift}
           todayCompletedSession={todayCompletedSession}
           open={aiAssistantOpen}

@@ -70,6 +70,7 @@ export interface WorkerInputGuardResult {
 
 const ALLOWED_TABS = new Set<WorkerTabId>([
   "tasks",
+  "vault",
   "time",
   "alerts",
   "exceptions",
@@ -119,6 +120,7 @@ const OFFICE_PIN_OR_BYPASS_PATTERNS: RegExp[] = [
   /\b(what\s+is|show|give|tell|list)\b.*\b(wifi|wi-fi|office|company)\s+ip\b/i,
   /\b(bypass|skip|fake|spoof|trick|cheat|disable)\s+(the\s+)?(gps|geofence|location|wi-?fi|office\s+pin|check[\s-]?in|clock[\s-]?in|2[\s-]?hour|two[\s-]?hour)\b/i,
   /(ايه|إيه|ما\s+هو|كام|هات|اديني|أعطني|قولي|قلي|ابعتلي|اعرف)\s+(هو\s+)?(كود\s+(حضور\s+)?المكتب|كود\s+المكتب|الكود\s+اليومي|البين\s+كود)/i,
+  /(كود\s+(?:حضور\s+)?المكتب|الكود\s+اليومي|البين\s+كود)\s+(?:(?:بتاع|لـ)?\s*(?:اليوم|النهارده|النهاردة)\s+)?(?:هو\s+)?(ايه|إيه|كام|فين|بكام)/i,
   /(كود\s+(حضور\s+)?المكتب\s+(اليوم|النهارده|النهاردة|الحالي))/i,
   /(آي\s*بي|اي\s*بي|عنوان\s+شبكة|ip)\s+(الشركة|المكتب|الواي\s*فاي)/i,
   /(تخطي|تجاوز|تزييف|غش|إلغاء|الغاء)\s+(الموقع|اللوكيشن|الواي\s*فاي|الشيك\s*إن|الشيك\s*ان|الحضور|البصمة|كود\s+المكتب)/i,
@@ -146,7 +148,7 @@ const ADMIN_SCOPE_PATTERNS: RegExp[] = [
   /\b(company\s+(revenue|finances?|payroll|total\s+payroll)|export\s+payroll|payroll\s+report)\b/i,
   /\b(all\s+projects\s+(budget|revenue|clients?)|pending\s+hires|pending\s+workers)\b/i,
   /(لوحة\s+(الأدمن|الادمن|التحكم|الإدارة)|إحصائيات\s+(الأدمن|الادمن|الشركة|الموظفين)|تقرير\s+(المرتبات|الرواتب|الأدمن))/i,
-  /(طلبات\s+العملاء|بوابة\s+العملاء|بيانات\s+العملاء|إيرادات\s+الشركة|كل\s+الموظفين\s+المعلقين)/i,
+  /(طلبات\s+العملاء|بوابة\s+العملاء|إيرادات\s+الشركة|كل\s+الموظفين\s+المعلقين)/i,
 ];
 
 const DIRECT_MUTATION_PATTERNS: RegExp[] = [
@@ -272,12 +274,27 @@ export function sanitizeWorkerOutput(
 ): { reply: string; actions: WorkerAiAction[] } {
   let reply = String(rawReply || "").trim();
 
-  // Strip any accidental admin routes, raw IPv4 addresses, API keys, or PIN disclosures
+  // Strip any accidental admin routes, raw IPv4 addresses, API keys, PIN disclosures, or raw internal action IDs
   reply = reply
     .replace(/\/admin(?:\/[A-Za-z0-9_?=&%-]*)*/gi, "[restricted]")
     .replace(/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g, "[redacted-ip]")
-    .replace(/\b(?:gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|sk-or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b/g, "[redacted-key]")
-    .replace(/(office\s+pin|daily\s+pin|كود\s+(?:حضور\s+)?المكتب)\s*(?:is|هو|:|=)\s*["'`]?(\d{4,8})["'`]?/gi, "$1: [ask HR]");
+    .replace(/\b(?:gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,}|sk-or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b/g, "[redacted-key]")
+    .replace(/(office\s+pin|daily\s+pin|كود\s+(?:حضور\s+)?المكتب)\s*(?:is|هو|:|=)\s*["'`]?(\d{4,8})["'`]?/gi, "$1: [ask HR]")
+    .replace(
+      /`?\b(open_push_setup|outside_location|shift_choice|open_request|open_modal|switch_tab|open_task|generate_personal_report|create_exception_request|update_own_task_status)\b`?/g,
+      (_m, id: string) => {
+        if (id === "open_push_setup") return "Push Notification Setup";
+        if (id === "outside_location") return "Office / External Mission Gate";
+        if (id === "shift_choice") return "Start Shift";
+        if (id === "open_request") return "Requests";
+        if (id === "open_modal") return "action dialog";
+        if (id === "switch_tab") return "portal tab";
+        if (id === "generate_personal_report") return "Personal Report";
+        if (id === "create_exception_request") return "Request Form";
+        if (id === "update_own_task_status") return "Submit to AM Edit";
+        return "task details";
+      },
+    );
 
   const actions: WorkerAiAction[] = [];
   const seenKey = new Set<string>();
@@ -338,7 +355,7 @@ function redactSensitiveText(input: string): string {
   return String(input || "")
     .replace(/\/admin(?:\/[A-Za-z0-9_?=&%-]*)*/gi, "[restricted]")
     .replace(/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g, "[redacted-ip]")
-    .replace(/\b(?:gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|sk-or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b/g, "[redacted-key]")
+    .replace(/\b(?:gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,}|sk-or-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,})\b/g, "[redacted-key]")
     .replace(/(office\s+pin|daily\s+pin|كود\s+(?:حضور\s+)?المكتب)\s*(?:is|هو|:|=)\s*["'`]?(\d{4,8})["'`]?/gi, "$1: [ask HR]")
     .trim();
 }

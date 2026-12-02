@@ -38,7 +38,7 @@ export interface WorkerAuthDeps {
   env?: Record<string, string | undefined>;
 }
 
-function getFirebaseApiKey(env: Record<string, string | undefined>): string {
+export function getFirebaseApiKey(env: Record<string, string | undefined> = process.env): string {
   return String(env.NEXT_PUBLIC_FIREBASE_API_KEY || DEFAULT_API_KEY).trim();
 }
 
@@ -200,6 +200,70 @@ export async function firestoreListCollection(
   } | null;
   if (!json || !Array.isArray(json.documents)) return [];
   return json.documents.filter((d) => Boolean(d?.fields)).map((d) => decodeFirestoreDoc(d));
+}
+
+/**
+ * Runs a Firestore REST `collectionGroup` query (`allDescendants: true`) using the verified
+ * worker's own Bearer ID token so Firestore security rules enforce access cleanly.
+ */
+export async function firestoreQueryCollectionGroup(
+  collectionId: string,
+  idToken: string,
+  opts: {
+    filters?: Array<{ field: string; op: "EQUAL" | "ARRAY_CONTAINS"; value: unknown }>;
+    limit?: number;
+  } & WorkerAuthDeps = {},
+): Promise<FirestoreDocRecord[]> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const env = opts.env ?? process.env;
+  const projectId = getFirebaseProjectId(env);
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents:runQuery`;
+
+  const fieldFilters = (opts.filters ?? []).map((f) => ({
+    fieldFilter: {
+      field: { fieldPath: f.field },
+      op: f.op,
+      value: encodeFilterValue(f.value),
+    },
+  }));
+
+  const structuredQuery: Record<string, unknown> = {
+    from: [{ collectionId, allDescendants: true }],
+    ...(opts.limit ? { limit: Math.min(Math.max(1, opts.limit), 300) } : { limit: 250 }),
+  };
+
+  if (fieldFilters.length === 1) {
+    structuredQuery.where = fieldFilters[0];
+  } else if (fieldFilters.length > 1) {
+    structuredQuery.where = {
+      compositeFilter: {
+        op: "AND",
+        filters: fieldFilters,
+      },
+    };
+  }
+
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+
+  if (!res.ok) return [];
+  const rows = (await res.json().catch(() => [])) as Array<{
+    document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+  }>;
+  if (!Array.isArray(rows)) return [];
+  const docs: FirestoreDocRecord[] = [];
+  for (const row of rows) {
+    if (row?.document?.fields) {
+      docs.push(decodeFirestoreDoc(row.document));
+    }
+  }
+  return docs;
 }
 
 /**

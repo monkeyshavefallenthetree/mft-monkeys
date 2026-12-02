@@ -1,10 +1,18 @@
 /**
  * Client-side Voice Assistant Engine (Zero external dependencies):
- * - Speech-to-Text (STT): Browser Web Speech API (`ar-EG`, `ar-SA`, `en-US`) + MediaRecorder Whisper fallback.
- * - Text-to-Speech (TTS): Native `window.speechSynthesis` with Egyptian Arabic (`ar-EG`) voice prioritization,
- *   markdown/code/URL/emoji stripping, iOS gesture unlock, and immediate barge-in cancellation.
+ * - Speech-to-Text (STT):
+ *   1. Server AI Voice (MediaRecorder + WebAudio `AudioContext`/`AnalyserNode` live RMS bars +
+ *      ~1.8s post-speech silence VAD via `startMicVadMonitor` -> `/api/ai/worker/transcribe`).
+ *   2. Optional Browser Live Web Speech API (`ar-EG`, `ar-SA`, `en-US`).
+ * - Text-to-Speech (TTS):
+ *   1. Server Neural Egyptian Arabic TTS (`POST /api/ai/worker/tts` -> unlocked `<audio>` playback
+ *      with instant `AbortController` barge-in cancellation).
+ *   2. Hardened Browser `window.speechSynthesis` fallback (`onvoiceschanged` hydration, 60ms post-cancel
+ *      defer to beat Chromium silent-drop race, `<= 180`-char sentence chunking to beat 15s freeze bug,
+ *      and Arabic voice presence guard so English voices never garble Arabic).
  *
- * Pure helpers (`sanitizeTextForSpeech`, `pickBestVoice`, `detectDialectFromText`) are Node-safe for unit testing.
+ * Pure helpers (`sanitizeTextForSpeech`, `chunkTextForSpeech`, `pickBestVoice`, `hasArabicVoice`,
+ * `detectDialectFromText`, `computeRmsLevel`) are Node-safe for unit testing.
  */
 
 import type { WorkerVoiceDialect } from "@/lib/server/workerAiTypes";
@@ -12,9 +20,14 @@ import type { WorkerVoiceDialect } from "@/lib/server/workerAiTypes";
 const EGYPTIAN_SPEECH_CUES =
   /(عايز|عاوز|اعمللي|اعملي|طلعلي|شوفلي|قدملي|ابعتلي|قولي|قلي|هاتلي|بكرة|بكره|النهارده|النهاردة|امبارح|كام|إزاي|ازاي|علشان|عشان|عندي|تاسك|تاسكاتي|شغلي|ساعاتي|شيفتي|محتاج|اوفرتايم|شيك\s*ان)/;
 
+export const DEFAULT_SPEECH_CHUNK_MAX_CHARS = 180;
+export const POST_CANCEL_SPEAK_DEFER_MS = 60;
+export const DEFAULT_VAD_SILENCE_MS = 1800;
+export const VOICE_SILENCE_RMS_FLOOR = 0.015;
+
 /**
  * Strips fenced code blocks, markdown syntax, URLs, `[id:...]`, and emojis
- * so `window.speechSynthesis` speaks clean, natural Arabic/Egyptian/English prose.
+ * so TTS engines speak clean, natural Arabic/Egyptian/English prose.
  */
 export function sanitizeTextForSpeech(markdown: string): string {
   let s = String(markdown || "");
@@ -52,6 +65,111 @@ export function sanitizeTextForSpeech(markdown: string): string {
 }
 
 /**
+ * Splits cleaned speech text into natural sentence/clause chunks <= `maxChars` (default 180)
+ * so Chromium's `speechSynthesis` 15-second utterance freeze bug never stalls playback.
+ */
+export function chunkTextForSpeech(
+  text: string,
+  maxChars: number = DEFAULT_SPEECH_CHUNK_MAX_CHARS,
+): string[] {
+  const safeMax = Math.max(40, Math.min(400, Math.round(maxChars)));
+  const normalized = String(text || "").replace(/\s+/g, " ").trim();
+  if (!normalized) return [];
+  if (normalized.length <= safeMax) return [normalized];
+
+  const sentences = normalized
+    .split(/(?<=[.!?؟؛])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const chunks: string[] = [];
+  let current = "";
+
+  const pushOversized = (segment: string) => {
+    const clauses = segment
+      .split(/(?<=[,،;:])\s+/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    for (const clause of clauses) {
+      if (clause.length <= safeMax) {
+        if (!current) {
+          current = clause;
+        } else if (current.length + 1 + clause.length <= safeMax) {
+          current = `${current} ${clause}`;
+        } else {
+          chunks.push(current);
+          current = clause;
+        }
+        continue;
+      }
+
+      const words = clause.split(" ").filter(Boolean);
+      for (const word of words) {
+        if (word.length > safeMax) {
+          if (current) {
+            chunks.push(current);
+            current = "";
+          }
+          for (let offset = 0; offset < word.length; offset += safeMax) {
+            chunks.push(word.slice(offset, offset + safeMax));
+          }
+          continue;
+        }
+        if (!current) {
+          current = word;
+        } else if (current.length + 1 + word.length <= safeMax) {
+          current = `${current} ${word}`;
+        } else {
+          chunks.push(current);
+          current = word;
+        }
+      }
+    }
+  };
+
+  for (const sentence of sentences) {
+    if (sentence.length <= safeMax) {
+      if (!current) {
+        current = sentence;
+      } else if (current.length + 1 + sentence.length <= safeMax) {
+        current = `${current} ${sentence}`;
+      } else {
+        chunks.push(current);
+        current = sentence;
+      }
+    } else {
+      if (current) {
+        chunks.push(current);
+        current = "";
+      }
+      pushOversized(sentence);
+    }
+  }
+
+  if (current) {
+    chunks.push(current);
+  }
+
+  return chunks;
+}
+
+/**
+ * Computes normalized RMS energy `[0..1]` from an `AnalyserNode.getByteTimeDomainData` buffer
+ * (centered around 128). Pure & Node-safe for deterministic unit tests.
+ */
+export function computeRmsLevel(timeDomainBytes: Uint8Array): number {
+  if (!timeDomainBytes || timeDomainBytes.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < timeDomainBytes.length; i++) {
+    const centered = (timeDomainBytes[i]! - 128) / 128;
+    sumSq += centered * centered;
+  }
+  const rms = Math.sqrt(sumSq / timeDomainBytes.length);
+  return Math.min(1, Math.max(0, rms));
+}
+
+/**
  * Detects the best TTS/UI dialect (`ar-EG` | `ar-SA` | `en-US`) from message text.
  */
 export function detectDialectFromText(
@@ -75,6 +193,42 @@ export interface SpeechVoiceLike {
   name?: string;
   localService?: boolean;
   default?: boolean;
+}
+
+/**
+ * Returns true if at least one installed browser voice supports Arabic.
+ */
+export function hasArabicVoice(voices: readonly SpeechVoiceLike[]): boolean {
+  for (const v of voices) {
+    const lang = String(v.lang || "").toLowerCase().replace("_", "-");
+    const name = String(v.name || "").toLowerCase();
+    if (
+      lang.startsWith("ar") ||
+      /arabic|egypt|salma|shakir|hoda|hamed|maged|tarik|laila|عربي|مصر/.test(name)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Arabic voice presence guard: ensures browser fallback TTS refuses to feed Arabic script
+ * into an English-only voice (which produces silent drops or garbled audio on Windows/Linux).
+ */
+export function hasCompatibleBrowserVoice(
+  voices: readonly SpeechVoiceLike[],
+  dialect: WorkerVoiceDialect,
+  text = "",
+): boolean {
+  if (!voices || voices.length === 0) return false;
+  const needsArabic = dialect !== "en-US" || /[\u0600-\u06FF]/.test(String(text || ""));
+  if (needsArabic) {
+    return Boolean(
+      pickBestVoice(voices, dialect === "en-US" ? "ar-EG" : dialect) || hasArabicVoice(voices),
+    );
+  }
+  return Boolean(pickBestVoice(voices, "en-US"));
 }
 
 /**
@@ -177,6 +331,15 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+function getAudioContextCtor(): (typeof AudioContext) | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return w.AudioContext ?? w.webkitAudioContext ?? null;
+}
+
 export function isWebSpeechRecognitionSupported(): boolean {
   return getSpeechRecognitionCtor() !== null;
 }
@@ -223,7 +386,140 @@ export function createBrowserSpeechRecognizer(
   return rec;
 }
 
+/* ─────────────────────────── WebAudio Live RMS & Silence VAD Monitor ─────────────────────────── */
+
+export interface MicVadStats {
+  vadActive: boolean;
+  heardSpeech: boolean;
+  peakRms: number;
+}
+
+export interface MicVadMonitor {
+  stop: () => MicVadStats;
+}
+
+export interface MicVadMonitorOptions {
+  /** Post-speech silence duration before invoking `onAutoStopSilence` (ms, default ~1800ms). */
+  silenceMs?: number;
+  /** RMS threshold above which audio counts as speech (default `VOICE_SILENCE_RMS_FLOOR`). */
+  speechRmsFloor?: number;
+  /** Live normalized mic level `[0..1]` for waveform UI bars. */
+  onLevel?: (level01: number) => void;
+  /** Invoked once after post-speech silence reaches `silenceMs`. */
+  onAutoStopSilence?: () => void;
+}
+
+/**
+ * Attaches a WebAudio `AudioContext` + `AnalyserNode` to an active `MediaStream` to:
+ * - Drive real-time RMS volume bars (`onLevel`).
+ * - Auto-stop after ~1.8s of post-speech silence (`onAutoStopSilence`) for true Hands-Free AI Voice.
+ * - Return `{ vadActive, heardSpeech, peakRms }` on `stop()` so dead-silence clips are skipped before upload.
+ */
+export function startMicVadMonitor(
+  stream: MediaStream,
+  opts: MicVadMonitorOptions = {},
+): MicVadMonitor {
+  const silenceMs = Math.max(800, Math.min(5000, opts.silenceMs ?? DEFAULT_VAD_SILENCE_MS));
+  const speechFloor = opts.speechRmsFloor ?? VOICE_SILENCE_RMS_FLOOR;
+  const AudioCtxCtor = getAudioContextCtor();
+
+  if (!AudioCtxCtor) {
+    return {
+      stop: () => ({ vadActive: false, heardSpeech: true, peakRms: 1 }),
+    };
+  }
+
+  let audioCtx: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let analyser: AnalyserNode | null = null;
+  let timeDomainBuf: Uint8Array<ArrayBuffer> | null = null;
+  let intervalId: number | null = null;
+  let stopped = false;
+  let vadActive = false;
+  let heardSpeech = false;
+  let speechFrames = 0;
+  let peakRms = 0;
+  let autoStopFired = false;
+  let lastSpeechAtMs = Date.now();
+
+  try {
+    audioCtx = new AudioCtxCtor();
+    if (audioCtx.state === "suspended") {
+      void audioCtx.resume().catch(() => {});
+    }
+    source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.72;
+    source.connect(analyser);
+    timeDomainBuf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+    vadActive = true;
+
+    intervalId = window.setInterval(() => {
+      if (stopped || !analyser || !timeDomainBuf) return;
+      analyser.getByteTimeDomainData(timeDomainBuf);
+      const rms = computeRmsLevel(timeDomainBuf);
+      if (rms > peakRms) peakRms = rms;
+
+      // Scale RMS into expressive [0..1] visual meter level
+      const visualLevel = Math.min(1, Math.max(0, rms * 6.5));
+      opts.onLevel?.(visualLevel);
+
+      const now = Date.now();
+      if (rms >= speechFloor) {
+        speechFrames += 1;
+        lastSpeechAtMs = now;
+        if (speechFrames >= 2) {
+          heardSpeech = true;
+        }
+      } else if (heardSpeech && !autoStopFired && now - lastSpeechAtMs >= silenceMs) {
+        autoStopFired = true;
+        opts.onAutoStopSilence?.();
+      }
+    }, 65);
+  } catch {
+    vadActive = false;
+  }
+
+  return {
+    stop: (): MicVadStats => {
+      if (!stopped) {
+        stopped = true;
+        if (intervalId !== null && typeof window !== "undefined") {
+          window.clearInterval(intervalId);
+          intervalId = null;
+        }
+        try {
+          source?.disconnect();
+        } catch {
+          /* ignore */
+        }
+        if (audioCtx) {
+          void audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+        source = null;
+        analyser = null;
+        opts.onLevel?.(0);
+      }
+      return { vadActive, heardSpeech, peakRms };
+    },
+  };
+}
+
+/* ─────────────────────────── Audio & TTS Playback Engine ─────────────────────────── */
+
 let ttsUnlocked = false;
+let audioUnlocked = false;
+let speechGeneration = 0;
+let activeTtsAbort: AbortController | null = null;
+let activeAudioEl: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let activeSpeakTimer: number | null = null;
+
+// Tiny 44-byte + 2-byte silent WAV data URI for iOS/Safari HTMLAudioElement gesture unlock
+const SILENT_WAV_DATA_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 /**
  * Unlocks `window.speechSynthesis` on iOS Safari during a user tap gesture.
@@ -242,20 +538,122 @@ export function unlockSpeechSynthesis(): void {
 }
 
 /**
- * Immediately stops any active speech playback (barge-in cancel).
+ * Unlocks BOTH `<audio>` / `AudioContext` (for server Neural TTS on iOS/Android/Safari)
+ * AND `window.speechSynthesis` (fallback) inside a user tap gesture.
  */
-export function stopSpeaking(): void {
-  if (!isSpeechSynthesisSupported()) return;
+export function unlockAudioPlayback(): void {
+  unlockSpeechSynthesis();
+  if (audioUnlocked || typeof window === "undefined") return;
+  audioUnlocked = true;
   try {
-    window.speechSynthesis.cancel();
+    const AudioCtxCtor = getAudioContextCtor();
+    if (AudioCtxCtor) {
+      const ctx = new AudioCtxCtor();
+      if (ctx.state === "suspended") {
+        void ctx.resume().finally(() => void ctx.close().catch(() => {}));
+      } else {
+        void ctx.close().catch(() => {});
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const a = new Audio(SILENT_WAV_DATA_URI);
+    a.volume = 0;
+    a.muted = true;
+    const p = a.play();
+    if (p && typeof p.then === "function") {
+      void p
+        .then(() => {
+          a.pause();
+        })
+        .catch(() => {});
+    }
   } catch {
     /* ignore */
   }
 }
 
+function cleanupActiveAudio(): void {
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.onplay = null;
+      activeAudioEl.onended = null;
+      activeAudioEl.onerror = null;
+      activeAudioEl.pause();
+      activeAudioEl.src = "";
+    } catch {
+      /* ignore */
+    }
+    activeAudioEl = null;
+  }
+  if (activeAudioUrl) {
+    try {
+      URL.revokeObjectURL(activeAudioUrl);
+    } catch {
+      /* ignore */
+    }
+    activeAudioUrl = null;
+  }
+}
+
 /**
- * Speaks cleaned text aloud using the best available browser voice for the dialect.
- * Returns `true` if speech was queued, `false` if unsupported or empty.
+ * Immediately stops ALL active speech playback — aborts any in-flight `/api/ai/worker/tts`
+ * request, halts `<audio>`, cancels deferred timers, and cancels `window.speechSynthesis` (barge-in).
+ */
+export function stopSpeaking(): void {
+  speechGeneration += 1;
+  if (activeSpeakTimer !== null && typeof window !== "undefined") {
+    window.clearTimeout(activeSpeakTimer);
+    activeSpeakTimer = null;
+  }
+  if (activeTtsAbort) {
+    try {
+      activeTtsAbort.abort();
+    } catch {
+      /* ignore */
+    }
+    activeTtsAbort = null;
+  }
+  cleanupActiveAudio();
+  if (isSpeechSynthesisSupported()) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function waitForBrowserVoices(timeoutMs = 350): Promise<SpeechSynthesisVoice[]> {
+  if (!isSpeechSynthesisSupported()) return Promise.resolve([]);
+  const immediate = window.speechSynthesis.getVoices();
+  if (immediate.length > 0) return Promise.resolve(immediate);
+
+  return new Promise<SpeechSynthesisVoice[]>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.speechSynthesis.removeEventListener?.("voiceschanged", onChange);
+      window.clearTimeout(timer);
+      resolve(window.speechSynthesis.getVoices());
+    };
+    const onChange = () => {
+      if (window.speechSynthesis.getVoices().length > 0) finish();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    window.speechSynthesis.addEventListener?.("voiceschanged", onChange);
+  });
+}
+
+/**
+ * Hardened browser `window.speechSynthesis` fallback:
+ * - Hydrates voices via `onvoiceschanged` before selecting.
+ * - Guards against missing Arabic OS voices (refuses to feed Arabic text to an English voice).
+ * - Defers `speak()` by 60ms after `cancel()` to avoid Chromium's silent-drop race condition.
+ * - Speaks `<= 180`-char chunks sequentially to avoid Chrome's 15-second freeze bug.
  */
 export function speakText(
   rawText: string,
@@ -270,28 +668,207 @@ export function speakText(
   const cleaned = sanitizeTextForSpeech(rawText);
   if (!cleaned) return false;
 
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.lang = dialect;
-    utterance.rate = dialect === "en-US" ? 1.02 : 0.98;
-    utterance.pitch = 1;
+  const chunks = chunkTextForSpeech(cleaned, DEFAULT_SPEECH_CHUNK_MAX_CHARS);
+  if (chunks.length === 0) return false;
 
-    const voices = window.speechSynthesis.getVoices();
+  stopSpeaking();
+  const gen = speechGeneration;
+
+  const runWithVoices = (voices: SpeechSynthesisVoice[]) => {
+    if (gen !== speechGeneration) return;
+
     const chosen = pickBestVoice(voices, dialect);
-    if (chosen) {
-      utterance.voice = chosen;
-      utterance.lang = chosen.lang || dialect;
+    // Arabic voice presence guard: if OS has voices installed but NONE are Arabic,
+    // never let an English voice garble or go silently stuck on Arabic script.
+    if (voices.length > 0 && !hasCompatibleBrowserVoice(voices, dialect, cleaned)) {
+      opts?.onEnd?.();
+      return;
     }
 
-    utterance.onstart = () => opts?.onStart?.();
-    utterance.onend = () => opts?.onEnd?.();
-    utterance.onerror = () => opts?.onError?.();
+    let startedFired = false;
+    let index = 0;
 
-    window.speechSynthesis.speak(utterance);
-    return true;
-  } catch {
-    opts?.onError?.();
+    const speakNextChunk = () => {
+      if (gen !== speechGeneration) return;
+      if (index >= chunks.length) {
+        opts?.onEnd?.();
+        return;
+      }
+      const chunk = chunks[index++]!;
+      try {
+        const utterance = new SpeechSynthesisUtterance(chunk);
+        utterance.lang = chosen?.lang || dialect;
+        utterance.rate = dialect === "en-US" ? 1.02 : 0.98;
+        utterance.pitch = 1;
+        if (chosen) utterance.voice = chosen;
+
+        utterance.onstart = () => {
+          if (gen !== speechGeneration) return;
+          if (!startedFired) {
+            startedFired = true;
+            opts?.onStart?.();
+          }
+        };
+        utterance.onend = () => {
+          if (gen !== speechGeneration) return;
+          speakNextChunk();
+        };
+        utterance.onerror = () => {
+          if (gen !== speechGeneration) return;
+          opts?.onError?.();
+        };
+
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        if (gen === speechGeneration) opts?.onError?.();
+      }
+    };
+
+    // 60ms post-cancel defer avoids Chromium's synchronous cancel()+speak() silent-drop bug
+    activeSpeakTimer = window.setTimeout(() => {
+      activeSpeakTimer = null;
+      if (gen !== speechGeneration) return;
+      speakNextChunk();
+    }, POST_CANCEL_SPEAK_DEFER_MS);
+  };
+
+  const immediateVoices = window.speechSynthesis.getVoices();
+  if (immediateVoices.length > 0) {
+    runWithVoices(immediateVoices);
+  } else {
+    void waitForBrowserVoices(350).then(runWithVoices);
+  }
+
+  return true;
+}
+
+export interface NeuralTtsPlaybackParams {
+  text: string;
+  dialect: WorkerVoiceDialect;
+  getIdToken: () => Promise<string | null>;
+  endpoint?: string;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: () => void;
+}
+
+/**
+ * Primary Neural Egyptian Arabic / Arabic / English TTS player via `POST /api/ai/worker/tts`:
+ * - Plays server-synthesized `audio/wav` through `<audio>` (identical quality across Windows,
+ *   Mac, Linux, Android & iOS Safari with ZERO OS Arabic voice dependency).
+ * - Supports instant `AbortController` barge-in cancellation via `stopSpeaking()`.
+ * - Falls back seamlessly to hardened Browser `speechSynthesis` (`speakText`) if the server
+ *   returns 503 or audio playback is unavailable.
+ */
+export async function speakTextWithNeuralTts(
+  params: NeuralTtsPlaybackParams,
+): Promise<boolean> {
+  const cleaned = sanitizeTextForSpeech(params.text);
+  if (!cleaned) {
+    params.onEnd?.();
     return false;
+  }
+
+  stopSpeaking();
+  const gen = speechGeneration;
+  const controller = new AbortController();
+  activeTtsAbort = controller;
+
+  const fallbackToBrowser = (): boolean => {
+    if (gen !== speechGeneration) return false;
+    if (isSpeechSynthesisSupported()) {
+      return speakText(cleaned, params.dialect, {
+        onStart: params.onStart,
+        onEnd: params.onEnd,
+        onError: params.onError,
+      });
+    }
+    params.onEnd?.();
+    return false;
+  };
+
+  try {
+    const idToken = await params.getIdToken();
+    if (gen !== speechGeneration) return false;
+    if (!idToken) {
+      if (activeTtsAbort === controller) activeTtsAbort = null;
+      return fallbackToBrowser();
+    }
+
+    const res = await fetch(params.endpoint ?? "/api/ai/worker/tts", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ text: cleaned, dialect: params.dialect }),
+      signal: controller.signal,
+    });
+
+    if (gen !== speechGeneration) return false;
+    if (activeTtsAbort === controller) activeTtsAbort = null;
+
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (!res.ok || !ct.includes("audio/")) {
+      return fallbackToBrowser();
+    }
+
+    const blob = await res.blob();
+    if (gen !== speechGeneration) return false;
+    if (!blob || blob.size < 44) {
+      return fallbackToBrowser();
+    }
+
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    activeAudioEl = audio;
+    activeAudioUrl = url;
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      audio.onplay = () => {
+        if (gen !== speechGeneration) return;
+        params.onStart?.();
+        done(true);
+      };
+
+      audio.onended = () => {
+        if (gen !== speechGeneration) return;
+        cleanupActiveAudio();
+        params.onEnd?.();
+        done(true);
+      };
+
+      audio.onerror = () => {
+        if (gen !== speechGeneration) return;
+        cleanupActiveAudio();
+        done(fallbackToBrowser());
+      };
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          if (gen !== speechGeneration) {
+            done(false);
+            return;
+          }
+          cleanupActiveAudio();
+          done(fallbackToBrowser());
+        });
+      }
+    });
+  } catch (err) {
+    if (activeTtsAbort === controller) activeTtsAbort = null;
+    if (gen !== speechGeneration) return false;
+    if (err instanceof Error && err.name === "AbortError") {
+      return false;
+    }
+    return fallbackToBrowser();
   }
 }

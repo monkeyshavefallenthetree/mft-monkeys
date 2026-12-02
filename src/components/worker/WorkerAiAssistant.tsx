@@ -34,10 +34,13 @@ import {
   isSpeechSynthesisSupported,
   isWebSpeechRecognitionSupported,
   pickSupportedAudioMimeType,
-  speakText,
+  speakTextWithNeuralTts,
+  startMicVadMonitor,
   stopSpeaking,
-  unlockSpeechSynthesis,
+  unlockAudioPlayback,
+  VOICE_SILENCE_RMS_FLOOR,
   type BrowserSpeechRecognizer,
+  type MicVadMonitor,
 } from "@/lib/worker/voiceSpeech";
 import {
   WorkerExceptionRequestCard,
@@ -156,12 +159,24 @@ function saveMessages(uid: string, list: ChatBubble[]): void {
 }
 
 /**
- * Safe React inline markdown renderer (bold `**...**` and inline code `` `...` ``).
+ * Safe React inline markdown renderer (bold `**...**`, inline code `` `...` ``, and safe `http(s)` links).
  * Zero `dangerouslySetInnerHTML`.
  */
+function sanitizeSafeHttpLink(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function renderInlineMarkdown(line: string, keyPrefix: string) {
   const parts: React.ReactNode[] = [];
-  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const tokenRe = /(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s)<>]+|\*\*[^*]+\*\*|`[^`]+`)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -171,7 +186,46 @@ function renderInlineMarkdown(line: string, keyPrefix: string) {
       parts.push(line.slice(lastIndex, match.index));
     }
     const token = match[0];
-    if (token.startsWith("**") && token.endsWith("**")) {
+    if (token.startsWith("[") && token.includes("](")) {
+      const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+      const safeHref = m ? sanitizeSafeHttpLink(m[2]!) : null;
+      if (m && safeHref) {
+        parts.push(
+          <a
+            key={`${keyPrefix}-a-${idx++}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-semibold text-red-600 underline underline-offset-2 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+          >
+            {m[1]}
+          </a>,
+        );
+      } else {
+        parts.push(token);
+      }
+    } else if (/^https?:\/\//i.test(token)) {
+      const cleanUrl = token.replace(/[.,،؛!?]+$/, "");
+      const trailing = token.slice(cleanUrl.length);
+      const safeHref = sanitizeSafeHttpLink(cleanUrl);
+      if (safeHref) {
+        parts.push(
+          <a
+            key={`${keyPrefix}-u-${idx++}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            dir="ltr"
+            className="break-all font-semibold text-red-600 underline underline-offset-2 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+          >
+            {cleanUrl}
+          </a>,
+        );
+        if (trailing) parts.push(trailing);
+      } else {
+        parts.push(token);
+      }
+    } else if (token.startsWith("**") && token.endsWith("**")) {
       parts.push(
         <strong key={`${keyPrefix}-b-${idx++}`} className="font-bold text-zinc-950 dark:text-white">
           {token.slice(2, -2)}
@@ -332,16 +386,15 @@ export default function WorkerAiAssistant({
   const [projects, setProjects] = useState<ProjectRow[]>([]);
   const [creatingBatchMsgId, setCreatingBatchMsgId] = useState<string | null>(null);
 
-  // Voice Assistant state (Egyptian Arabic مصري default)
+  // Voice Assistant state (Egyptian Arabic مصري + AI Voice Whisper/Gemini STT default)
   const [dialect, setDialect] = useState<WorkerVoiceDialect>("ar-EG");
-  const [sttMode, setSttMode] = useState<"browser" | "whisper">(() =>
-    isWebSpeechRecognitionSupported() ? "browser" : "whisper",
-  );
+  const [sttMode, setSttMode] = useState<"browser" | "whisper">("whisper");
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [interimText, setInterimText] = useState("");
+  const [micLevel, setMicLevel] = useState(0);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
@@ -351,12 +404,29 @@ export default function WorkerAiAssistant({
   const recognizerRef = useRef<BrowserSpeechRecognizer | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const vadMonitorRef = useRef<MicVadMonitor | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const handsFreeRef = useRef(handsFree);
   const openRef = useRef(open);
   const dialectRef = useRef(dialect);
   const sttModeRef = useRef(sttMode);
+  const projectHintsRef = useRef("");
+
+  const projectHints = useMemo(
+    () =>
+      projects
+        .map((p) => String(p.name || (p.title as string) || "").trim())
+        .filter(Boolean)
+        .slice(0, 12)
+        .join(", ")
+        .slice(0, 220),
+    [projects],
+  );
+
+  useEffect(() => {
+    projectHintsRef.current = projectHints;
+  }, [projectHints]);
 
   useEffect(() => {
     handsFreeRef.current = handsFree;
@@ -410,11 +480,17 @@ export default function WorkerAiAssistant({
       setSpeakingMsgId(null);
       clearRecordTimer();
       setInterimText("");
+      setMicLevel(0);
       setListening(false);
       setRecordSeconds(0);
       if (opts?.disableHandsFree) {
         handsFreeRef.current = false;
         setHandsFree(false);
+      }
+
+      if (vadMonitorRef.current) {
+        vadMonitorRef.current.stop();
+        vadMonitorRef.current = null;
       }
 
       if (recognizerRef.current) {
@@ -695,7 +771,10 @@ export default function WorkerAiAssistant({
   const speakAssistantReply = useCallback(
     (msgId: string, replyText: string, rearmHandsFree: boolean) => {
       const targetDialect = detectDialectFromText(replyText, dialectRef.current);
-      const started = speakText(replyText, targetDialect, {
+      void speakTextWithNeuralTts({
+        text: replyText,
+        dialect: targetDialect,
+        getIdToken: async () => (auth.currentUser ? auth.currentUser.getIdToken() : null),
         onStart: () => setSpeakingMsgId(msgId),
         onEnd: () => {
           setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
@@ -711,15 +790,8 @@ export default function WorkerAiAssistant({
           setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
         },
       });
-      if (!started && rearmHandsFree && handsFreeRef.current && openRef.current) {
-        window.setTimeout(() => {
-          if (handsFreeRef.current && openRef.current) {
-            startVoiceCaptureRef.current();
-          }
-        }, 400);
-      }
     },
-    [],
+    [auth],
   );
 
   const sendMessage = useCallback(
@@ -839,6 +911,9 @@ export default function WorkerAiAssistant({
         const ext = mimeType.includes("mp4") ? "mp4" : mimeType.includes("ogg") ? "ogg" : "webm";
         form.append("audio", blob, `voice.${ext}`);
         form.append("dialect", dialectRef.current);
+        if (projectHintsRef.current) {
+          form.append("hints", projectHintsRef.current);
+        }
 
         const res = await fetch("/api/ai/worker/transcribe", {
           method: "POST",
@@ -848,8 +923,22 @@ export default function WorkerAiAssistant({
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
           transcript?: string;
+          emptySpeech?: boolean;
           error?: string;
         } | null;
+
+        if (res.ok && data?.ok && (data.emptySpeech || !data.transcript?.trim())) {
+          if (handsFreeRef.current) {
+            handsFreeRef.current = false;
+            setHandsFree(false);
+          }
+          setErrorText(
+            dialectRef.current === "en-US"
+              ? "No clear speech detected — please speak closer to the mic."
+              : "ما سمعتش كلام واضح — قرّب من المايك وجرّب تاني.",
+          );
+          return;
+        }
 
         if (!res.ok || !data?.ok || !data.transcript?.trim()) {
           setErrorText(
@@ -874,12 +963,42 @@ export default function WorkerAiAssistant({
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       mediaStreamRef.current = stream;
       const mime = pickSupportedAudioMimeType();
       const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
       const resolvedMime = recorder.mimeType || mime || "audio/webm";
       audioChunksRef.current = [];
+
+      if (vadMonitorRef.current) {
+        vadMonitorRef.current.stop();
+        vadMonitorRef.current = null;
+      }
+      vadMonitorRef.current = startMicVadMonitor(stream, {
+        silenceMs: 1800,
+        speechRmsFloor: VOICE_SILENCE_RMS_FLOOR,
+        onLevel: (lvl) => setMicLevel(lvl),
+        onAutoStopSilence: () => {
+          if (mediaRecorderRef.current?.state === "recording") {
+            try {
+              mediaRecorderRef.current.stop();
+            } catch {
+              /* ignore */
+            }
+          }
+        },
+      });
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
@@ -890,11 +1009,32 @@ export default function WorkerAiAssistant({
         clearRecordTimer();
         setListening(false);
         setRecordSeconds(0);
+        setMicLevel(0);
+        const vadStats = vadMonitorRef.current ? vadMonitorRef.current.stop() : null;
+        vadMonitorRef.current = null;
         const chunks = audioChunksRef.current;
         audioChunksRef.current = [];
         if (mediaStreamRef.current) {
           mediaStreamRef.current.getTracks().forEach((t) => t.stop());
           mediaStreamRef.current = null;
+        }
+        // Skip dead-silence clips cleanly before uploading to Whisper/Gemini
+        if (
+          vadStats &&
+          vadStats.vadActive &&
+          !vadStats.heardSpeech &&
+          vadStats.peakRms < VOICE_SILENCE_RMS_FLOOR
+        ) {
+          if (handsFreeRef.current) {
+            handsFreeRef.current = false;
+            setHandsFree(false);
+          }
+          setErrorText(
+            dialectRef.current === "en-US"
+              ? "No speech detected — tap the mic when you are ready."
+              : "لم يتم التقاط صوت — اضغط المايك لما تكون جاهز تتكلم.",
+          );
+          return;
         }
         const blob = new Blob(chunks, { type: resolvedMime });
         void transcribeRecordedBlob(blob, resolvedMime);
@@ -916,6 +1056,7 @@ export default function WorkerAiAssistant({
     } catch {
       setErrorText("Microphone permission denied — allow microphone access to use voice.");
       setListening(false);
+      setMicLevel(0);
     }
   }, [clearRecordTimer, transcribeRecordedBlob]);
 
@@ -927,6 +1068,7 @@ export default function WorkerAiAssistant({
     }
     recognizerRef.current = rec;
     let finalTranscript = "";
+    let lastInterim = "";
 
     rec.onresult = (ev) => {
       let interim = "";
@@ -939,6 +1081,7 @@ export default function WorkerAiAssistant({
           interim += piece;
         }
       }
+      lastInterim = interim;
       setInterimText((finalTranscript + interim).trim());
     };
 
@@ -966,7 +1109,11 @@ export default function WorkerAiAssistant({
       setListening(false);
       setRecordSeconds(0);
       recognizerRef.current = null;
-      const textToSend = finalTranscript.trim();
+      const textToSend = (
+        finalTranscript.trim()
+          ? `${finalTranscript.trim()} ${lastInterim.trim()}`
+          : finalTranscript || lastInterim
+      ).trim();
       setInterimText("");
       if (textToSend) {
         void sendMessage(textToSend, { fromVoice: true });
@@ -998,14 +1145,18 @@ export default function WorkerAiAssistant({
   }, [clearRecordTimer, sendMessage, startWhisperRecording]);
 
   const startVoiceCapture = useCallback(() => {
-    unlockSpeechSynthesis();
+    unlockAudioPlayback();
     stopSpeaking();
     setSpeakingMsgId(null);
     setErrorText(null);
     if (sttModeRef.current === "browser" && isWebSpeechRecognitionSupported()) {
       startBrowserRecognition();
-    } else {
+    } else if (isMediaRecorderSupported()) {
       void startWhisperRecording();
+    } else if (isWebSpeechRecognitionSupported()) {
+      startBrowserRecognition();
+    } else {
+      setErrorText("Voice input is not supported in this browser.");
     }
   }, [startBrowserRecognition, startWhisperRecording]);
 
@@ -1014,7 +1165,7 @@ export default function WorkerAiAssistant({
   }, [startVoiceCapture]);
 
   const handleMicToggle = useCallback(() => {
-    unlockSpeechSynthesis();
+    unlockAudioPlayback();
     if (listening) {
       // Stop gracefully so recognition/recorder submits captured clip
       if (recognizerRef.current) {
@@ -1043,7 +1194,7 @@ export default function WorkerAiAssistant({
   }, [listening, speakingMsgId, startVoiceCapture, stopAllVoiceActivity]);
 
   const handleToggleHandsFree = useCallback(() => {
-    unlockSpeechSynthesis();
+    unlockAudioPlayback();
     if (handsFree) {
       stopAllVoiceActivity({ disableHandsFree: true });
     } else {
@@ -1056,13 +1207,14 @@ export default function WorkerAiAssistant({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    unlockAudioPlayback();
     void sendMessage(input);
   };
 
   const resolvedActorEmail = (auth.currentUser?.email || workerEmail || "").trim().toLowerCase();
   const resolvedActorName = workerFullName || workerFirstName || "Team Member";
   const webSpeechAvailable = isWebSpeechRecognitionSupported();
-  const ttsAvailable = isSpeechSynthesisSupported();
+  const ttsAvailable = true;
 
   return (
     <>
@@ -1206,7 +1358,7 @@ export default function WorkerAiAssistant({
                       <button
                         type="button"
                         onClick={() => {
-                          unlockSpeechSynthesis();
+                          unlockAudioPlayback();
                           setAutoSpeak((v) => {
                             if (v) {
                               stopSpeaking();
@@ -1314,7 +1466,7 @@ export default function WorkerAiAssistant({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    unlockSpeechSynthesis();
+                                    unlockAudioPlayback();
                                     if (isSpeakingThis) {
                                       stopSpeaking();
                                       setSpeakingMsgId(null);
@@ -1676,9 +1828,25 @@ export default function WorkerAiAssistant({
                       </span>
                     </span>
                     {listening && (
-                      <span className="font-mono text-[11px] tabular-nums">
-                        {fmtElapsedSec(recordSeconds)}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {sttMode === "whisper" && (
+                          <div className="flex h-3.5 items-end gap-0.5" aria-hidden>
+                            {[0.45, 0.75, 1, 0.8, 0.5].map((scale, bi) => {
+                              const pct = Math.max(20, Math.min(100, Math.round(micLevel * scale * 100)));
+                              return (
+                                <span
+                                  key={bi}
+                                  style={{ height: `${pct}%` }}
+                                  className="w-1 rounded-full bg-red-600 transition-all duration-75 dark:bg-red-400"
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+                        <span className="font-mono text-[11px] tabular-nums">
+                          {fmtElapsedSec(recordSeconds)}
+                        </span>
+                      </div>
                     )}
                   </div>
                   {interimText && (
