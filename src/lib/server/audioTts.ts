@@ -192,9 +192,13 @@ async function synthesizeWithGemini(params: {
   const configuredModel = readEnv(params.env, "GEMINI_TTS_MODEL");
   const models = Array.from(
     new Set(
-      [configuredModel, "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"].filter(
-        Boolean,
-      ),
+      [
+        configuredModel,
+        "gemini-3.8-flash-tts",
+        "gemini-2.5-flash-preview-tts",
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.1-flash-tts-preview",
+      ].filter(Boolean),
     ),
   );
   const voiceName = params.dialect === "en-US" ? "Puck" : "Aoede";

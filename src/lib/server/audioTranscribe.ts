@@ -25,6 +25,17 @@ import type { WorkerVoiceDialect } from "./workerAiTypes";
 
 export const MAX_AUDIO_BYTES = 6 * 1024 * 1024; // 6 MB
 export const MAX_WHISPER_HINTS_CHARS = 220;
+export const MAX_GEMINI_HINTS_CHARS = 1_200;
+
+function sanitizeExtendedHints(rawHints: unknown, maxChars = MAX_GEMINI_HINTS_CHARS): string {
+  if (typeof rawHints !== "string") return "";
+  return rawHints
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[<>`"{}[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
+}
 
 export const ALLOWED_AUDIO_MIME_TYPES = new Set<string>([
   "audio/webm",
@@ -467,42 +478,53 @@ export async function transcribeAudioBuffer(
     };
   }
 
+  const preferGroq = readEnv(env, "VOICE_STT_PROVIDER").toLowerCase() === "groq";
+  const order: Array<"gemini" | "groq"> = preferGroq ? ["groq", "gemini"] : ["gemini", "groq"];
   let sawEmptySilenceProvider: "groq" | "gemini" | null = null;
 
-  if (groqKey) {
-    const groqOut = await transcribeWithGroq({
-      audioBytes: params.audioBytes,
-      mime: check.mime,
-      dialect,
-      hints: params.hints,
-      apiKey: groqKey,
-      fetchImpl,
-      timeoutMs,
-    });
-    if (groqOut.ok) {
-      return { ok: true, transcript: groqOut.transcript, provider: "groq", dialect };
-    }
-    if (groqOut.emptySilence) {
-      sawEmptySilenceProvider = "groq";
-    }
-  }
-
-  if (geminiKey) {
-    const gemOut = await transcribeWithGemini({
-      audioBytes: params.audioBytes,
-      mime: check.mime,
-      dialect,
-      hints: params.hints,
-      apiKey: geminiKey,
-      env,
-      fetchImpl,
-      timeoutMs,
-    });
-    if (gemOut.ok) {
-      return { ok: true, transcript: gemOut.transcript, provider: "gemini", dialect };
-    }
-    if (gemOut.emptySilence) {
-      sawEmptySilenceProvider = "gemini";
+  for (const provider of order) {
+    if (provider === "gemini") {
+      if (!geminiKey) continue;
+      const gemOut = await transcribeWithGemini({
+        audioBytes: params.audioBytes,
+        mime: check.mime,
+        dialect,
+        hints: sanitizeExtendedHints(params.hints),
+        apiKey: geminiKey,
+        env,
+        fetchImpl,
+        timeoutMs,
+      });
+      if (gemOut.ok) {
+        return { ok: true, transcript: gemOut.transcript, provider: "gemini", dialect };
+      }
+      if (gemOut.emptySilence) {
+        sawEmptySilenceProvider = "gemini";
+        return {
+          ok: true,
+          transcript: "",
+          emptySpeech: true,
+          provider: "gemini",
+          dialect,
+        };
+      }
+    } else {
+      if (!groqKey) continue;
+      const groqOut = await transcribeWithGroq({
+        audioBytes: params.audioBytes,
+        mime: check.mime,
+        dialect,
+        hints: params.hints,
+        apiKey: groqKey,
+        fetchImpl,
+        timeoutMs,
+      });
+      if (groqOut.ok) {
+        return { ok: true, transcript: groqOut.transcript, provider: "groq", dialect };
+      }
+      if (groqOut.emptySilence) {
+        sawEmptySilenceProvider = "groq";
+      }
     }
   }
 
@@ -581,7 +603,7 @@ export async function handleWorkerTranscribeRequest(
 
   const dialect = normalizeDialect(form.get("dialect"));
   const rawHints = form.get("hints");
-  const hints = typeof rawHints === "string" ? sanitizeWhisperHints(rawHints) : "";
+  const hints = typeof rawHints === "string" ? sanitizeExtendedHints(rawHints) : "";
   const mimeType = audioField.type || "audio/webm";
 
   // Check declared size before buffering into memory

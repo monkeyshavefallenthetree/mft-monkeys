@@ -970,7 +970,7 @@ function CanvaImportModalInner({
                   rows={5}
                   value={bulkRawInput}
                   onChange={(e) => setBulkRawInput(e.target.value)}
-                  placeholder={`One link per line or JSON array:\nContent Calendar Nov | https://www.canva.com/design/DAGxyz123/edit\nhttps://www.canva.com/design/DAGabc456/view - Mood Boards\n[{"title":"Brand Kit","url":"https://www.canva.com/design/DAGdef789/edit","category":"brand-kit","monthKey":"evergreen"}]`}
+                  placeholder={`One link per line or JSON array (paste the FULL Canva link — share links & tokens are kept as-is):\nContent Calendar Nov | https://www.canva.com/d/sO-Vj4XP3ERlose\nhttps://www.canva.com/design/DAG123456/tokABC/edit - Mood Boards\n[{"title":"Brand Kit","url":"https://www.canva.com/design/DAGdef789/tokXYZ/edit","category":"brand-kit","monthKey":"evergreen"}]`}
                   className="w-full rounded-xl border border-zinc-300 bg-white p-3 font-mono text-[11.5px] text-zinc-900 placeholder:text-zinc-400 focus:border-[#00C4CC] focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
@@ -1415,6 +1415,7 @@ CANVA_REDIRECT_URI=${statusData.redirectUri}`}
                                 href={design.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
                                 className="ml-auto text-[11px] font-semibold text-[#7D2AE8] hover:underline dark:text-[#00C4CC]"
                               >
                                 Open ↗

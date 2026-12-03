@@ -27,12 +27,18 @@ import {
   type WorkerAuthDeps,
 } from "./workerAiAuth";
 import type { WorkerAiContext } from "./workerAiContext";
+import {
+  bilingualFuzzyMatch,
+  normalizeBilingualText,
+  parseDateRangeFromText,
+  shiftYmd,
+} from "@/lib/worker/bilingualMatch";
 
 export const WORKER_AI_TOOLS: AiToolDefinition[] = [
   {
     name: "get_my_tasks",
     description:
-      "Search and read full details of ONLY the authenticated worker's own assigned tasks, including full description, Brief & Strategy items, Task Submissions, unresolved Edits by Sherif, assignedByName, dueDate, priority, and completed archive.",
+      "Search and read full details of ONLY the authenticated worker's own assigned tasks, including timestamps (createdAt, updatedAt, completedAt, activityDate), Brief & Strategy items, Task Submissions, unresolved Edits by Sherif, assignedByName, dueDate, priority, and completed archive.",
     parameters: {
       type: "object",
       properties: {
@@ -43,7 +49,7 @@ export const WORKER_AI_TOOLS: AiToolDefinition[] = [
         },
         projectName: {
           type: "string",
-          description: "Optional project name filter (partial/bilingual match).",
+          description: "Optional project name filter (partial or bilingual Arabic/English match).",
         },
         onlySherifEdits: {
           type: "boolean",
@@ -51,11 +57,28 @@ export const WORKER_AI_TOOLS: AiToolDefinition[] = [
         },
         includeCompleted: {
           type: "boolean",
-          description: "Include completed/archived tasks (default false unless status is 'completed').",
+          description: "Include completed/archived tasks (default false unless status is 'completed' or date filter set).",
+        },
+        lastDays: {
+          type: "number",
+          description: "Filter to tasks active/created/updated/completed in the last N Cairo days (e.g. 10 for 'آخر 10 أيام' / 'last 10 days').",
+        },
+        fromDate: {
+          type: "string",
+          description: "Optional start date YYYY-MM-DD (inclusive).",
+        },
+        toDate: {
+          type: "string",
+          description: "Optional end date YYYY-MM-DD (inclusive).",
+        },
+        dateField: {
+          type: "string",
+          description: "Which timestamp to filter against (default: any_activity).",
+          enum: ["any_activity", "created", "updated", "completed", "due"],
         },
         query: {
           type: "string",
-          description: "Optional keyword search across task title, description, project, briefs, submissions, or Sherif edit notes.",
+          description: "Optional bilingual keyword search across task title, description, project, briefs, submissions, or Sherif edit notes.",
         },
       },
     },
@@ -149,13 +172,7 @@ function resolveOptionalCategorySlug(rawCategory: string): {
 }
 
 function normText(raw: unknown): string {
-  return String(raw ?? "")
-    .toLowerCase()
-    .replace(/[أإآ]/g, "ا")
-    .replace(/ة/g, "ه")
-    .replace(/ى/g, "ي")
-    .replace(/\s+/g, " ")
-    .trim();
+  return normalizeBilingualText(String(raw ?? ""));
 }
 
 function extractProjectIdFromVaultPath(docPath: string): string {
@@ -211,52 +228,116 @@ export function createWorkerToolExecutor(params: {
         typeof args.status === "string" && args.status.trim()
           ? args.status.trim().toLowerCase()
           : null;
-      const projectFilter = normText(args.projectName);
+      const projectFilterRaw = typeof args.projectName === "string" ? args.projectName.trim() : "";
       const onlySherifEdits = args.onlySherifEdits === true;
-      const includeCompleted =
-        args.includeCompleted === true || statusFilter === "completed";
-      const queryStr = normText(args.query);
+      const queryRaw = typeof args.query === "string" ? args.query.trim() : "";
+      const lastDaysRaw = Number(args.lastDays);
+      let fromDate =
+        typeof args.fromDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(args.fromDate.trim())
+          ? args.fromDate.trim().slice(0, 10)
+          : null;
+      let toDate =
+        typeof args.toDate === "string" && /^\d{4}-\d{2}-\d{2}/.test(args.toDate.trim())
+          ? args.toDate.trim().slice(0, 10)
+          : null;
+      const dateField = typeof args.dateField === "string" ? args.dateField.trim() : "any_activity";
+      if (Number.isFinite(lastDaysRaw) && lastDaysRaw >= 1) {
+        const clamped = Math.min(365, Math.floor(lastDaysRaw));
+        toDate = toDate ?? ctx.todayCairoYmd;
+        fromDate = fromDate ?? shiftYmd(toDate, -(clamped - 1));
+      } else if (!fromDate && !toDate && queryRaw) {
+        const parsedRange = parseDateRangeFromText(queryRaw, ctx.todayCairoYmd);
+        if (parsedRange) {
+          fromDate = parsedRange.fromDate;
+          toDate = parsedRange.toDate;
+        }
+      }
+      if (fromDate && !toDate) toDate = ctx.todayCairoYmd;
 
-      let matched = ctx.fullData.tasks.filter((t) => {
-        if (!includeCompleted && t.status === "completed") return false;
-        if (statusFilter && t.status !== statusFilter) return false;
-        if (onlySherifEdits && !(t.returnedBySherif || t.unresolvedSherifEditsCount > 0)) {
-          return false;
-        }
-        if (projectFilter) {
-          const pName = normText(t.projectName);
-          if (!pName.includes(projectFilter) && !projectFilter.includes(pName || "__none__")) {
+      const hasDateFilter = Boolean(fromDate || toDate);
+      const includeCompleted =
+        args.includeCompleted === true || statusFilter === "completed" || hasDateFilter;
+
+      let matched = ctx.fullData.tasks
+        .filter((t) => {
+          if (!includeCompleted && t.status === "completed") return false;
+          if (statusFilter && t.status !== statusFilter) return false;
+          if (onlySherifEdits && !(t.returnedBySherif || t.unresolvedSherifEditsCount > 0)) {
             return false;
           }
-        }
-        if (queryStr) {
-          const hay = normText(
-            [
-              t.title,
-              t.description,
-              t.projectName,
-              t.department,
-              t.status,
-              t.priority,
-              t.assignedByName,
-              t.rejectionReason,
-              ...t.briefItems.map((b) => `${b.title} ${b.description ?? ""}`),
-              ...t.submissions.map((s) => `${s.title} ${s.description ?? ""}`),
-              ...t.edits.map((e) => `${e.byName} ${e.fileName ?? ""} ${e.notes}`),
-            ].join(" "),
-          );
-          const tokens = queryStr.split(" ").filter((tok) => tok.length >= 2);
-          if (tokens.length > 0 && !tokens.every((tok) => hay.includes(tok))) {
+          if (projectFilterRaw && !bilingualFuzzyMatch(t.projectName ?? "", projectFilterRaw)) {
             return false;
           }
-        }
-        return true;
-      });
+          if (hasDateFilter) {
+            const subDates = t.submissions
+              .map((s) => (typeof s.submittedAt === "string" ? s.submittedAt.slice(0, 10) : ""))
+              .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+            const editDates = t.edits
+              .map((e) => (typeof e.createdAt === "string" ? e.createdAt.slice(0, 10) : ""))
+              .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+            const candidates =
+              dateField === "due"
+                ? t.dueDate
+                  ? [t.dueDate]
+                  : []
+                : dateField === "created"
+                  ? t.createdAtYmd
+                    ? [t.createdAtYmd]
+                    : []
+                  : dateField === "completed"
+                    ? t.completedAtYmd
+                      ? [t.completedAtYmd]
+                      : []
+                    : [
+                        t.completedAtYmd,
+                        t.updatedAtYmd,
+                        ...subDates,
+                        ...editDates,
+                        t.createdAtYmd,
+                        t.assignedAtYmd,
+                      ].filter((d): d is string => Boolean(d));
+            const effective = candidates.length > 0 ? candidates : t.activityYmd ? [t.activityYmd] : t.dueDate ? [t.dueDate] : [];
+            if (!effective.some((d) => (!fromDate || d >= fromDate) && (!toDate || d <= toDate))) {
+              return false;
+            }
+          }
+          if (queryRaw) {
+            const parsedDate = parseDateRangeFromText(queryRaw, ctx.todayCairoYmd);
+            const nonDateWords = queryRaw
+              .replace(/\b(?:last|past|within|recent|this|month|week|today|yesterday|days?)\b/gi, " ")
+              .replace(/(?:آخر|اخر|خلال|النهارده|امبارح|اسبوع|اسبوعين|شهر|أيام|ايام|يوم|تيم|\d+|[٠-٩]+)/g, " ")
+              .trim();
+            if (!parsedDate || nonDateWords.length >= 2) {
+              const effQ = parsedDate ? nonDateWords : queryRaw;
+              const hay = [
+                t.title,
+                t.description,
+                t.projectName ?? "",
+                t.department ?? "",
+                t.status,
+                t.priority,
+                t.assignedByName ?? "",
+                t.rejectionReason ?? "",
+                ...t.briefItems.map((b) => `${b.title} ${b.description ?? ""}`),
+                ...t.submissions.map((s) => `${s.title} ${s.description ?? ""}`),
+                ...t.edits.map((e) => `${e.byName} ${e.fileName ?? ""} ${e.notes}`),
+              ].join(" ");
+              if (effQ && !bilingualFuzzyMatch(hay, effQ)) return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const da = a.activityYmd ?? a.dueDate ?? "0000-00-00";
+          const db = b.activityYmd ?? b.dueDate ?? "0000-00-00";
+          return db.localeCompare(da);
+        });
 
       const totalMatched = matched.length;
-      matched = matched.slice(0, 15);
+      matched = matched.slice(0, 20);
 
       return {
+        dateRange: hasDateFilter ? { fromDate, toDate, dateField } : null,
         totalMatched,
         counts: {
           open: ctx.tasks.openCount,
@@ -274,6 +355,7 @@ export function createWorkerToolExecutor(params: {
           projectName: t.projectName,
           assignedByName: t.assignedByName,
           dueDate: t.dueDate,
+          activityDate: t.activityYmd ?? t.dueDate ?? null,
           description: t.description || null,
           returnedBySherif: t.returnedBySherif,
           rejectionReason: t.rejectionReason,

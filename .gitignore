@@ -4,3 +4,7 @@
 .env*.local
 *.tsbuildinfo
 next-env.d.ts
+
+# Local Canva client JSON exports
+canva-exports/
+

@@ -643,7 +643,11 @@ await test("7. Token refresh, search designs, folder browse, 403/402 A P SCH err
   assert.equal(searchJson.ok, true);
   assert.equal(searchJson.continuation, "next-cursor-page-2");
   assert.equal(searchJson.items.length, 2);
-  assert.equal(searchJson.items[0]?.url, "https://www.canva.com/design/DAGcal_12345/edit");
+  assert.equal(
+    searchJson.items[0]?.url,
+    "https://www.canva.com/design/DAGcal_12345/edit?exp=temporary",
+    "Canva edit_url must be returned VERBATIM (tokens required to open)",
+  );
   assert.equal(searchJson.items[0]?.suggestedCategory, "calendar");
   assert.equal(searchJson.items[0]?.suggestedMonthKey, "2026-11");
   assert.equal(searchJson.items[1]?.suggestedCategory, "brand-kit");
@@ -671,7 +675,10 @@ await test("7. Token refresh, search designs, folder browse, 403/402 A P SCH err
     items: Array<{ id: string; url: string; suggestedCategory: string; suggestedMonthKey: string }>;
   };
   assert.equal(folderJson.folders[0]?.id, "FAFolderSub1");
-  assert.equal(folderJson.items[0]?.url, "https://www.canva.com/design/DAGfolderDesign1/edit");
+  assert.equal(
+    folderJson.items[0]?.url,
+    "https://www.canva.com/design/DAGfolderDesign1/edit?token=abc",
+  );
   assert.equal(folderJson.items[0]?.suggestedCategory, "mood-boards");
   assert.equal(folderJson.items[0]?.suggestedMonthKey, "2026-04");
 
@@ -711,6 +718,10 @@ await test("8. Canonical URLs, design ID extraction & bilingual metadata classif
     toCanonicalCanvaDesignUrl("DAGxyz123", {
       edit_url: "https://www.canva.com/design/DAGxyz123/edit?exp=99999",
     }),
+    "https://www.canva.com/design/DAGxyz123/edit?exp=99999",
+  );
+  assert.equal(
+    toCanonicalCanvaDesignUrl("DAGxyz123", null),
     "https://www.canva.com/design/DAGxyz123/edit",
   );
   assert.equal(
@@ -824,7 +835,7 @@ await test("10. parseCanvaBulkInput handles JSON arrays, pipe/dash/markdown/bare
   assert.equal(jsonItems[0]?.description, "MCP exported brand deck");
   assert.deepEqual(jsonItems[0]?.tags, ["vip", "identity"]);
 
-  assert.equal(jsonItems[1]?.url, "https://www.canva.com/design/DAGmood_222/edit");
+  assert.equal(jsonItems[1]?.url, "https://www.canva.com/design/DAGmood_222/view?exp=999");
   assert.equal(jsonItems[1]?.suggestedCategory, "mood-boards");
   assert.equal(jsonItems[1]?.suggestedMonthKey, "2026-11");
 
@@ -843,7 +854,7 @@ await test("10. parseCanvaBulkInput handles JSON arrays, pipe/dash/markdown/bare
 
   assert.equal(lineItems.length, 4);
   assert.equal(lineItems[0]?.title, "Silk Meadow Calender");
-  assert.equal(lineItems[0]?.url, "https://www.canva.com/design/DAGline111/edit");
+  assert.equal(lineItems[0]?.url, "https://www.canva.com/design/DAGline111/view?exp=123");
   assert.equal(lineItems[0]?.suggestedCategory, "calendar");
   assert.equal(lineItems[0]?.suggestedMonthKey, "2026-04");
 
@@ -855,6 +866,39 @@ await test("10. parseCanvaBulkInput handles JSON arrays, pipe/dash/markdown/bare
 
   assert.equal(lineItems[3]?.url, "https://www.canva.com/design/DAGline444/edit");
   assert.ok(lineItems[3]?.title.includes("DAGline444"));
+});
+
+await test("11. Canva URLs stay verbatim (tokens / canva.com/d shortlinks), d:<short> dedupe ids & 'Copy of' classification", () => {
+  const shortUrl = "https://www.canva.com/d/sO-Vj4XP3ERlose";
+  const tokenUrl = "https://www.canva.com/design/DAG123456/tokABC/edit";
+
+  // toCanonicalCanvaDesignUrl prefers real URLs verbatim
+  assert.equal(toCanonicalCanvaDesignUrl("DAG123456", { edit_url: tokenUrl }), tokenUrl);
+  assert.equal(toCanonicalCanvaDesignUrl("DAG123456", { view_url: shortUrl }), shortUrl);
+
+  // ID extraction handles /design/<id>/<token>/edit and /d/<short>
+  assert.equal(extractCanvaDesignIdFromUrl(tokenUrl), "DAG123456");
+  assert.equal(extractCanvaDesignIdFromUrl(shortUrl), "d:sO-Vj4XP3ERlose");
+
+  // parseCanvaBulkInput keeps pasted URLs verbatim (lines + JSON) and dedupes by id / d:short
+  const lines = parseCanvaBulkInput(
+    [`Studio Moodboard | ${shortUrl}`, `${tokenUrl} - Strategy Deck`, `Duplicate | ${shortUrl}`].join("\n"),
+    { nowMs: Date.UTC(2026, 2, 15) },
+  );
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0]?.url, shortUrl);
+  assert.equal(lines[0]?.id, "d:sO-Vj4XP3ERlose");
+  assert.equal(lines[1]?.url, tokenUrl);
+
+  const json = parseCanvaBulkInput(JSON.stringify([{ title: "Token Design", url: tokenUrl }]));
+  assert.equal(json[0]?.url, tokenUrl);
+
+  // "Copy of ..." duplicates are NOT scripts
+  assert.equal(inferCanvaVaultMetadata({ title: "Copy of Six seven studio" }).category, "assets");
+  assert.equal(inferCanvaVaultMetadata({ title: "نسخة من Six seven studio" }).category, "assets");
+  assert.equal(inferCanvaVaultMetadata({ title: "Ad Copy & Reels Scripts" }).category, "scripts");
+  assert.equal(inferCanvaVaultMetadata({ title: "Ad Copy Deck" }).category, "scripts");
+  assert.equal(inferCanvaVaultMetadata({ title: "craft hub SCRIPTS" }).category, "scripts");
 });
 
 console.log(`\nAll ${passed} Canva Connect verification checks passed.\n`);

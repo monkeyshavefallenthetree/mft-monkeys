@@ -862,8 +862,9 @@ await test("Gateway falls through custom(500) -> opencode(403) -> gemini(404->20
       return new Response(JSON.stringify({ error: "rate_limit_exceeded" }), { status: 429 });
     }
     if (
-      url.includes("gemini-3.1-flash-lite:generateContent") ||
+      url.includes("gemini-3.8-flash:generateContent") ||
       url.includes("gemini-3.5-flash-lite:generateContent") ||
+      url.includes("gemini-3.1-flash-lite:generateContent") ||
       url.includes("gemini-flash-lite-latest:generateContent")
     ) {
       return new Response(JSON.stringify({ error: "NOT_FOUND" }), { status: 404 });
@@ -948,10 +949,13 @@ await test("BOTH AQ. and AIza Gemini keys default to generativelanguage.googleap
     const body = JSON.parse(String(init?.body || "{}")) as { contents?: Array<{ role?: string }> };
     aqCalls.push({ url, headers, contents: body.contents ?? [] });
 
-    if (url.includes("/models/gemini-3.1-flash-lite:generateContent")) {
-      return new Response(JSON.stringify({ error: { message: "NOT_FOUND" } }), { status: 404 });
+    if (url.includes("/models/gemini-3.8-flash:generateContent")) {
+      return new Response(JSON.stringify({ error: { message: "BUSY" } }), { status: 503 });
     }
     if (url.includes("/models/gemini-3.5-flash-lite:generateContent")) {
+      return new Response(JSON.stringify({ error: { message: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (url.includes("/models/gemini-3.1-flash-lite:generateContent")) {
       return new Response(JSON.stringify({ error: { message: "RESOURCE_EXHAUSTED" } }), { status: 429 });
     }
     if (url.includes("/models/gemini-flash-lite-latest:generateContent")) {
@@ -982,7 +986,7 @@ await test("BOTH AQ. and AIza Gemini keys default to generativelanguage.googleap
   assert.equal(vRes.provider, "gemini");
   assert.equal(vRes.model, "gemini-flash-lite-latest");
   assert.equal(vRes.text, "Gemini 3.x AQ. reply OK");
-  assert.equal(aqCalls.length, 3);
+  assert.equal(aqCalls.length, 4);
   for (const call of aqCalls) {
     assert.ok(
       call.url.startsWith("https://generativelanguage.googleapis.com/v1beta/models/"),
@@ -1021,7 +1025,7 @@ await test("BOTH AQ. and AIza Gemini keys default to generativelanguage.googleap
   assert.ok(vertexFallbackCalls[0]!.startsWith("https://generativelanguage.googleapis.com/"));
   assert.ok(vertexFallbackCalls[1]!.startsWith("https://aiplatform.googleapis.com/"));
 
-  // Standard AIza... key routes to generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite
+  // Standard AIza... key routes to generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash
   const studioCalls: Array<{ url: string; headers: Record<string, string> }> = [];
   const studioFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -1043,11 +1047,11 @@ await test("BOTH AQ. and AIza Gemini keys default to generativelanguage.googleap
 
   assert.equal(sRes.ok, true);
   assert.equal(sRes.provider, "gemini");
-  assert.equal(sRes.model, "gemini-3.1-flash-lite");
+  assert.equal(sRes.model, "gemini-3.8-flash");
   assert.equal(studioCalls.length, 1);
   assert.equal(
     studioCalls[0]!.url,
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
   );
   assert.ok(!studioCalls[0]!.url.includes("?key="), "AI Studio URL must not expose key in query string");
   assert.equal(studioCalls[0]!.headers["x-goog-api-key"], studioKey);
@@ -1943,7 +1947,7 @@ await test("audioTranscribe.ts validates MIME/size, enforces approved-worker aut
   assert.ok(capturedPrompt.includes("Silk Meadow") && capturedPrompt.includes("تاسك"));
   assert.ok(capturedPrompt.length <= MAX_WHISPER_HINTS_CHARS);
 
-  // 3) Groq 429 -> falls back to Gemini Audio (`gemini-3.5-transcribe` on generativelanguage + x-goog-api-key header, NEVER key in URL)
+  // 3) Gemini STT primary (gemini-3.5-transcribe) fails 429 -> falls back to Groq Whisper; plus VOICE_STT_PROVIDER=groq override -> falls back to Gemini
   const vertexKey = "AQ.MockVertexVoiceKey999";
   let geminiUrl = "";
   let geminiKeyHeader = "";
@@ -1969,7 +1973,7 @@ await test("audioTranscribe.ts validates MIME/size, enforces approved-worker aut
 
   const fbOut = await transcribeAudioBuffer(
     { audioBytes: sampleBytes, mimeType: "audio/mp4", dialect: "ar-EG" },
-    { fetchImpl: fallbackFetch, env: { GROQ_API_KEY: "gsk_rl", GEMINI_API_KEY: vertexKey } },
+    { fetchImpl: fallbackFetch, env: { GROQ_API_KEY: "gsk_rl", GEMINI_API_KEY: vertexKey, VOICE_STT_PROVIDER: "groq" } },
   );
   assert.equal(fbOut.ok, true);
   if (fbOut.ok) {
@@ -2517,13 +2521,17 @@ await test("audioTts.ts builds valid 44-byte RIFF WAV headers, handles Gemini TT
   assert.equal(dv.getUint16(34, true), 16); // bitsPerSample
   assert.equal(dv.getUint32(40, true), 6);
 
-  // 2) Gemini 3.8-flash-lite-tts 404 -> 3.1-flash-tts-preview L16 PCM wrapped to WAV; Groq Orpheus NOT called unless opted in
+  // 2) Gemini 3.8-flash-tts primary 503 / 2.5-flash-preview-tts / 3.8-flash-lite-tts 404 -> 3.1-flash-tts-preview L16 PCM wrapped to WAV
   const ttsCalls: string[] = [];
   const fakePcmBase64 = Buffer.from(new Uint8Array(64)).toString("base64");
   const ttsFetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     ttsCalls.push(url);
-    if (url.includes("gemini-3.8-flash-lite-tts")) {
+    if (
+      url.includes("gemini-3.8-flash-tts") ||
+      url.includes("gemini-2.5-flash-preview-tts") ||
+      url.includes("gemini-3.8-flash-lite-tts")
+    ) {
       return new Response(JSON.stringify({ error: "NOT_FOUND" }), { status: 404 });
     }
     if (url.includes("gemini-3.1-flash-tts-preview")) {

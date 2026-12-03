@@ -68,6 +68,11 @@ export interface WorkerFullTaskRecord {
   department: string | null;
   dueDate: string | null;
   startDate: string | null;
+  createdAtYmd?: string;
+  updatedAtYmd?: string;
+  completedAtYmd?: string;
+  assignedAtYmd?: string;
+  activityYmd?: string;
   projectId: string | null;
   projectName: string | null;
   assignedByName: string | null;
@@ -509,7 +514,32 @@ export function buildSelfScopedWorkerContext(params: {
     const unresolvedSherifEdits = getUnresolvedSherifEdits(row);
     const returnedBySherif =
       row.returnedBySherif === true || unresolvedSherifEdits.length > 0;
+function maxYmd(candidates: Array<string | null | undefined>): string | undefined {
+  let best: string | undefined;
+  for (const c of candidates) {
+    if (!c || !/^\d{4}-\d{2}-\d{2}$/.test(c)) continue;
+    if (!best || c > best) best = c;
+  }
+  return best;
+}
+
     const rawDesc = typeof d.data.description === "string" ? stripHtmlForSearch(d.data.description) : "";
+    const dueYmd = toYmdSafe(d.data.dueDate);
+    const createdAtYmd = toYmdSafe(d.data.createdAt) ?? undefined;
+    const updatedAtYmd = toYmdSafe(d.data.updatedAt) ?? undefined;
+    const completedAtYmd = toYmdSafe(d.data.completedAt) ?? undefined;
+    const assignedAtYmd = toYmdSafe(d.data.assignedAt) ?? undefined;
+    const activityYmd =
+      maxYmd([
+        completedAtYmd,
+        updatedAtYmd,
+        ...submissions.map((s) => toYmdSafe(s.submittedAt)),
+        ...edits.map((e) => toYmdSafe(e.createdAt)),
+        createdAtYmd,
+        assignedAtYmd,
+      ]) ??
+      dueYmd ??
+      undefined;
 
     fullTasks.push({
       id: d.id,
@@ -518,8 +548,13 @@ export function buildSelfScopedWorkerContext(params: {
       status,
       priority: String(d.data.priority || "medium").toLowerCase(),
       department: typeof d.data.department === "string" && d.data.department.trim() ? d.data.department.trim() : null,
-      dueDate: toYmdSafe(d.data.dueDate),
+      dueDate: dueYmd,
       startDate: toYmdSafe(d.data.startDate),
+      ...(createdAtYmd ? { createdAtYmd } : {}),
+      ...(updatedAtYmd ? { updatedAtYmd } : {}),
+      ...(completedAtYmd ? { completedAtYmd } : {}),
+      ...(assignedAtYmd ? { assignedAtYmd } : {}),
+      ...(activityYmd ? { activityYmd } : {}),
       projectId,
       projectName: resolvedProjName ? resolvedProjName.slice(0, 64) : null,
       assignedByName: getTaskAssignerLabel(row),

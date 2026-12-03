@@ -78,28 +78,29 @@ export interface CanvaSearchResponse {
 const CANVA_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
 /**
- * Converts a Canva design ID (plus optional temporary API `urls`) into a permanent
- * canonical design URL (`https://www.canva.com/design/{id}/edit`) because Canva Connect
- * API `urls.edit_url` expires after 30 days.
+ * Returns the best working Canva URL for a design. ALWAYS prefers the real `edit_url` /
+ * `view_url` (or a user-pasted link) VERBATIM — Canva returns "cannot open" for bare
+ * `/design/{id}/edit` links that lack the share/edit token or `canva.com/d/<short>` form.
+ * Only when neither URL exists is a bare `https://www.canva.com/design/{id}/edit` built.
  */
 export function toCanonicalCanvaDesignUrl(
   id: unknown,
   fallbackUrls?: { edit_url?: unknown; view_url?: unknown } | null,
 ): string {
+  const verbatimEdit = sanitizeHttpUrl(fallbackUrls?.edit_url);
+  if (verbatimEdit) return verbatimEdit;
+  const verbatimView = sanitizeHttpUrl(fallbackUrls?.view_url);
+  if (verbatimView) return verbatimView;
   const cleanId = typeof id === "string" ? id.trim() : "";
   if (CANVA_ID_RE.test(cleanId)) {
     return `https://www.canva.com/design/${cleanId}/edit`;
   }
-  const fallbackEdit = sanitizeHttpUrl(fallbackUrls?.edit_url);
-  if (fallbackEdit) return fallbackEdit;
-  const fallbackView = sanitizeHttpUrl(fallbackUrls?.view_url);
-  if (fallbackView) return fallbackView;
   return "";
 }
 
 /**
- * Extracts the canonical Canva design ID from any Canva design URL (`/design/{id}/edit`,
- * `/design/{id}/view`, etc.) for exact duplicate detection in Client Vault.
+ * Extracts a stable Canva identity from any Canva URL for exact duplicate detection:
+ * `<id>` from `/design/{id}(/token)/edit|view`, or `d:<shortcode>` from `canva.com/d/<shortcode>`.
  */
 export function extractCanvaDesignIdFromUrl(rawUrl: unknown): string | null {
   const safe = sanitizeHttpUrl(rawUrl);
@@ -109,7 +110,9 @@ export function extractCanvaDesignIdFromUrl(rawUrl: unknown): string | null {
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     if (host !== "canva.com" && !host.endsWith(".canva.com")) return null;
     const match = /\/design\/([A-Za-z0-9_-]{6,64})(?:\/|$)/i.exec(parsed.pathname);
-    return match ? match[1]! : null;
+    if (match) return match[1]!;
+    const short = /^\/d\/([A-Za-z0-9_-]{6,64})\/?$/i.exec(parsed.pathname);
+    return short ? `d:${short[1]!}` : null;
   } catch {
     return null;
   }
@@ -138,6 +141,13 @@ const CATEGORY_KEYWORD_RULES: Array<{ slug: string; patterns: RegExp[] }> = [
     ],
   },
   {
+    slug: "scripts",
+    patterns: [
+      /\b(scripts?|copywriting|ad\s*copy|social\s*copy|copy\s*deck|captions?|voiceover|reels?\s*script)\b/i,
+      /(سكريبت|سكريبتات|كابشن|محتوى\s*نصي)/i,
+    ],
+  },
+  {
     slug: "strategy",
     patterns: [
       /\b(strategy|stratgey|strategies|roadmap|pillars|deck|campaign\s*plan)\b/i,
@@ -149,13 +159,6 @@ const CATEGORY_KEYWORD_RULES: Array<{ slug: string; patterns: RegExp[] }> = [
     patterns: [
       /\b(references?|refrnces?|refs?|inspo|inspiration|benchmarks?)\b/i,
       /(ريفرنس|مراجع|مرجع|إلهام|امثلة)/i,
-    ],
-  },
-  {
-    slug: "scripts",
-    patterns: [
-      /\b(scripts?|copywriting|captions?|voiceover|reels?\s*script)\b/i,
-      /(سكريبت|سكريبتات|كابشن|محتوى\s*نصي)/i,
     ],
   },
   {
@@ -205,7 +208,10 @@ export function inferCanvaVaultMetadata(params: {
     : typeof params.folderPath === "string"
       ? params.folderPath
       : "";
-  const combinedRaw = `${params.title || ""} ${folderJoined}`.trim();
+  // Canva "Copy of X" / Arabic "نسخة من X" duplicates must classify by X, not by the word "copy".
+  const stripDuplicatePrefix = (text: string): string =>
+    text.replace(/^\s*(?:(?:copy\s+of|نسخة\s+من|نسخه\s+من)\s+)+/i, "").trim();
+  const combinedRaw = `${stripDuplicatePrefix(params.title || "")} ${stripDuplicatePrefix(folderJoined)}`.trim();
   const norm = normalizeVaultSearchText(combinedRaw);
 
   let category = "assets";
@@ -428,9 +434,8 @@ export function parseCanvaBulkInput(
               : "";
           const extractedFromUrl = extractCanvaDesignIdFromUrl(rawUrlStr);
           const resolvedId = rawId ?? extractedFromUrl;
-          const canonicalUrl = resolvedId
-            ? toCanonicalCanvaDesignUrl(resolvedId, { edit_url: rawUrlStr })
-            : sanitizeHttpUrl(rawUrlStr) || "";
+          // KEEP user-pasted / API URLs VERBATIM (tokens & /d/ shortlinks are required to open the design).
+          const canonicalUrl = sanitizeHttpUrl(rawUrlStr) || (rawId ? toCanonicalCanvaDesignUrl(rawId, null) : "");
 
           if (!canonicalUrl) continue;
 
@@ -440,7 +445,7 @@ export function parseCanvaBulkInput(
               : typeof row.name === "string" && row.name.trim()
                 ? row.name.trim()
                 : resolvedId
-                  ? `Canva Design ${resolvedId}`
+                  ? `Canva Design ${resolvedId.replace(/^d:/, "")}`
                   : canonicalUrl;
 
           const inferred = inferCanvaVaultMetadata({
@@ -509,10 +514,8 @@ export function parseCanvaBulkInput(
     if (!safeUrl) return;
 
     const extractedId = extractCanvaDesignIdFromUrl(safeUrl);
-    const canonicalUrl = extractedId
-      ? toCanonicalCanvaDesignUrl(extractedId, { edit_url: safeUrl })
-      : safeUrl;
-    if (!canonicalUrl) return;
+    // KEEP the pasted URL VERBATIM (share tokens & canva.com/d/<short> links are required to open).
+    const canonicalUrl = safeUrl;
 
     const beforeRaw = line.slice(0, match.index);
     const afterRaw = line.slice(match.index + match[0]!.length);
@@ -527,7 +530,7 @@ export function parseCanvaBulkInput(
     } else if (afterClean) {
       title = afterClean;
     } else {
-      title = extractedId ? `Canva Design ${extractedId}` : canonicalUrl;
+      title = extractedId ? `Canva Design ${extractedId.replace(/^d:/, "")}` : canonicalUrl;
     }
 
     const inferred = inferCanvaVaultMetadata({

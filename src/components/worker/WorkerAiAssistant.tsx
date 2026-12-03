@@ -46,6 +46,19 @@ import {
   WorkerExceptionRequestCard,
   WorkerTaskStatusActionCard,
 } from "./WorkerAiActionCards";
+import {
+  buildSavedWorkerSession,
+  createWorkerSessionId,
+  deleteWorkerAiSessionFromCloud,
+  exportWorkerSessionsDebugJson,
+  listWorkerAiSessionsFromCloud,
+  loadLocalWorkerSessions,
+  removeLocalWorkerSession,
+  saveWorkerAiSessionToCloud,
+  upsertLocalWorkerSession,
+  workerArchiveStorageKey,
+  type SavedWorkerChatSession,
+} from "@/lib/worker/workerAiChatStorage";
 import { WorkerAiReportCard } from "./WorkerAiReportCard";
 
 export const WORKER_AI_STORAGE_PREFIX = "mft_worker_ai_v1_";
@@ -56,6 +69,7 @@ export function clearWorkerAiHistory(uid: string): void {
   if (typeof window === "undefined" || !uid) return;
   try {
     window.localStorage.removeItem(`${WORKER_AI_STORAGE_PREFIX}${uid}`);
+    window.localStorage.removeItem(workerArchiveStorageKey(uid));
   } catch {
     /* ignore storage failures */
   }
@@ -79,6 +93,7 @@ interface ChatBubble {
   id: string;
   role: "user" | "assistant";
   content: string;
+  createdAt?: number;
   mode?: "llm" | "local" | "guardrail";
   blocked?: boolean;
   actions?: WorkerAiAction[];
@@ -90,6 +105,9 @@ interface ChatBubble {
   exceptionDrafts?: WorkerCreateExceptionDraft[];
   /** Self-scoped `generate_personal_report` cards (CSV + Print/PDF). */
   reportDrafts?: WorkerGeneratePersonalReportDraft[];
+  inputSource?: "text" | "voice";
+  feedback?: "up" | "down";
+  feedbackNote?: string;
 }
 
 export interface WorkerAiAssistantProps {
@@ -386,6 +404,19 @@ export default function WorkerAiAssistant({
   const [projects, setProjects] = useState<ProjectRow[]>([]);
   const [creatingBatchMsgId, setCreatingBatchMsgId] = useState<string | null>(null);
 
+  // Saved multi-session archive & problem feedback state
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => createWorkerSessionId());
+  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
+  const [savedSessions, setSavedSessions] = useState<SavedWorkerChatSession[]>(() =>
+    uid ? loadLocalWorkerSessions(uid) : [],
+  );
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<"all" | "flagged">("all");
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [openFeedbackMsgIds, setOpenFeedbackMsgIds] = useState<Record<string, boolean>>({});
+  const [feedbackDraftNotes, setFeedbackDraftNotes] = useState<Record<string, string>>({});
+
   // Voice Assistant state (Egyptian Arabic مصري + AI Voice Whisper/Gemini STT default)
   const [dialect, setDialect] = useState<WorkerVoiceDialect>("ar-EG");
   const [sttMode, setSttMode] = useState<"browser" | "whisper">("whisper");
@@ -415,12 +446,15 @@ export default function WorkerAiAssistant({
 
   const projectHints = useMemo(
     () =>
-      projects
-        .map((p) => String(p.name || (p.title as string) || "").trim())
-        .filter(Boolean)
-        .slice(0, 12)
+      Array.from(
+        new Set(
+          projects
+            .map((p) => String(p.name || (p.title as string) || "").trim())
+            .filter(Boolean),
+        ),
+      )
         .join(", ")
-        .slice(0, 220),
+        .slice(0, 1_200),
     [projects],
   );
 
@@ -444,11 +478,60 @@ export default function WorkerAiAssistant({
     sttModeRef.current = sttMode;
   }, [sttMode]);
 
-  // Persist last 25 turns per uid in localStorage
+  // Hydrate saved sessions from Firestore on open (gracefully merges with local sessions)
+  useEffect(() => {
+    if (!open || !uid) return;
+    let cancelled = false;
+    void (async () => {
+      const cloud = await listWorkerAiSessionsFromCloud(db, uid);
+      if (cancelled || cloud.length === 0) return;
+      setSavedSessions((prev) => {
+        const merged = new Map<string, SavedWorkerChatSession>();
+        for (const s of prev) merged.set(s.id, s);
+        for (const s of cloud) {
+          const cur = merged.get(s.id);
+          if (!cur || s.updatedAt > cur.updatedAt) merged.set(s.id, s);
+        }
+        return Array.from(merged.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, uid, db]);
+
+  // Persist last 25 turns per uid in localStorage + multi-session archive & cloud sync
   useEffect(() => {
     if (!uid) return;
     saveMessages(uid, messages);
-  }, [uid, messages]);
+    if (messages.length === 0) return;
+    const sessionObj = buildSavedWorkerSession({
+      id: activeSessionId,
+      ownerUid: uid,
+      ownerEmail: workerEmail,
+      ownerName: workerFullName || workerFirstName,
+      role: workerRole || "member",
+      createdAt: activeSessionCreatedAt,
+      messages: messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt ?? Date.now(),
+        mode: m.mode,
+        blocked: m.blocked,
+        actions: m.actions,
+        inputSource: m.inputSource,
+        feedback: m.feedback,
+        feedbackNote: m.feedbackNote,
+      })),
+    });
+    const nextArchive = upsertLocalWorkerSession(uid, sessionObj);
+    setSavedSessions(nextArchive);
+    const timer = window.setTimeout(() => {
+      void saveWorkerAiSessionToCloud(db, sessionObj);
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [uid, messages, activeSessionId, activeSessionCreatedAt, db, workerEmail, workerFullName, workerFirstName, workerRole]);
 
   // Pre-warm speechSynthesis voices list on browsers that populate asynchronously
   useEffect(() => {
@@ -809,10 +892,13 @@ export default function WorkerAiAssistant({
       setSpeakingMsgId(null);
       setErrorText(null);
       setInput("");
+      const nowTs = Date.now();
       const userBubble: ChatBubble = {
-        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `u_${nowTs}_${Math.random().toString(36).slice(2, 6)}`,
         role: "user",
         content: text,
+        createdAt: nowTs,
+        inputSource: opts?.fromVoice ? "voice" : "text",
       };
       setMessages((prev) => [...prev, userBubble]);
       setSending(true);
@@ -868,6 +954,7 @@ export default function WorkerAiAssistant({
           id: bubbleId,
           role: "assistant",
           content: data.reply,
+          createdAt: Date.now(),
           mode: data.mode,
           blocked: data.blocked,
           actions: Array.isArray(data.actions) ? data.actions : [],
@@ -1259,6 +1346,38 @@ export default function WorkerAiAssistant({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !showHistory;
+                    setShowHistory(next);
+                    if (next && uid) {
+                      setHistoryLoading(true);
+                      void listWorkerAiSessionsFromCloud(db, uid)
+                        .then((cloud) => {
+                          const localList = loadLocalWorkerSessions(uid);
+                          const merged = new Map<string, SavedWorkerChatSession>();
+                          for (const s of localList) merged.set(s.id, s);
+                          for (const s of cloud) {
+                            const cur = merged.get(s.id);
+                            if (!cur || s.updatedAt > cur.updatedAt) merged.set(s.id, s);
+                          }
+                          setSavedSessions(
+                            Array.from(merged.values()).sort((a, b) => b.updatedAt - a.updatedAt),
+                          );
+                        })
+                        .finally(() => setHistoryLoading(false));
+                    }
+                  }}
+                  title="Browse saved chat sessions & flagged issues"
+                  className={`rounded-lg px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                    showHistory
+                      ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      : "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white"
+                  }`}
+                >
+                  🕘 History{savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
+                </button>
                 {messages.length > 0 && (
                   <button
                     type="button"
@@ -1266,12 +1385,13 @@ export default function WorkerAiAssistant({
                       stopAllVoiceActivity({ disableHandsFree: true });
                       setMessages([]);
                       setErrorText(null);
-                      clearWorkerAiHistory(uid);
+                      setActiveSessionId(createWorkerSessionId());
+                      setActiveSessionCreatedAt(Date.now());
                     }}
-                    title="Clear conversation"
+                    title="Save current chat & start a fresh session"
                     className="rounded-lg px-2 py-1 text-[11px] font-semibold text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white cursor-pointer"
                   >
-                    Clear
+                    + New
                   </button>
                 )}
                 <button
@@ -1398,6 +1518,150 @@ export default function WorkerAiAssistant({
               </div>
             </div>
 
+            {/* Saved Chat History & Problem Review Panel */}
+            {showHistory && (
+              <div className="border-b border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/95">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-zinc-900 dark:text-white">
+                      Saved Chats ({savedSessions.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHistoryFilter(historyFilter === "all" ? "flagged" : "all")
+                      }
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                        historyFilter === "flagged"
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-zinc-200/80 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                      }`}
+                    >
+                      {historyFilter === "flagged" ? "⚠ Flagged Only" : "All"}
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {savedSessions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => exportWorkerSessionsDebugJson(savedSessions)}
+                        className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 cursor-pointer"
+                      >
+                        ⬇ Export JSON
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowHistory(false)}
+                      className="text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Search saved chats or flagged notes…"
+                  className="mt-2 w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                />
+                <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto">
+                  {historyLoading ? (
+                    <p className="py-2 text-center text-[11px] text-zinc-500">Syncing…</p>
+                  ) : (
+                    (() => {
+                      const q = historySearch.trim().toLowerCase();
+                      const filtered = savedSessions.filter((s) => {
+                        if (historyFilter === "flagged" && (s.flaggedCount ?? 0) === 0) return false;
+                        if (!q) return true;
+                        const hay = [
+                          s.title,
+                          ...s.messages.map((m) => `${m.content} ${m.feedbackNote ?? ""}`),
+                        ]
+                          .join(" ")
+                          .toLowerCase();
+                        return hay.includes(q);
+                      });
+                      if (filtered.length === 0) {
+                        return (
+                          <p className="py-2 text-center text-[11px] text-zinc-500">
+                            No saved sessions match.
+                          </p>
+                        );
+                      }
+                      return filtered.map((s) => (
+                        <div
+                          key={s.id}
+                          className={`flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                            s.id === activeSessionId
+                              ? "border-red-300 bg-red-50/70 dark:border-red-800 dark:bg-red-950/30"
+                              : "border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-950"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              stopAllVoiceActivity({ disableHandsFree: true });
+                              setActiveSessionId(s.id);
+                              setActiveSessionCreatedAt(s.createdAt || Date.now());
+                              setMessages(
+                                s.messages.slice(-MAX_STORED_TURNS).map((msg) => ({
+                                  id: msg.id,
+                                  role: msg.role,
+                                  content: msg.content,
+                                  createdAt: msg.createdAt,
+                                  mode: msg.mode,
+                                  blocked: msg.blocked,
+                                  actions: msg.actions,
+                                  inputSource: msg.inputSource,
+                                  feedback: msg.feedback,
+                                  feedbackNote: msg.feedbackNote,
+                                })),
+                              );
+                              setShowHistory(false);
+                            }}
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
+                                {s.title}
+                              </span>
+                              {(s.flaggedCount ?? 0) > 0 && (
+                                <span className="shrink-0 rounded-full bg-amber-100 px-1.5 font-mono text-[9px] font-bold text-amber-800">
+                                  ⚠ {s.flaggedCount}
+                                </span>
+                              )}
+                            </div>
+                            <p className="truncate text-[10px] text-zinc-500">
+                              {new Date(s.updatedAt).toLocaleString()} · {s.messageCount} msgs
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              removeLocalWorkerSession(uid, s.id);
+                              setSavedSessions((prev) => prev.filter((x) => x.id !== s.id));
+                              void deleteWorkerAiSessionFromCloud(db, s.id);
+                              if (s.id === activeSessionId) {
+                                setMessages([]);
+                                setActiveSessionId(createWorkerSessionId());
+                                setActiveSessionCreatedAt(Date.now());
+                              }
+                            }}
+                            title="Delete saved chat"
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-red-100 hover:text-red-700 cursor-pointer"
+                          >
+                            🗑
+                          </button>
+                        </div>
+                      ));
+                    })()
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Messages Feed */}
             <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3.5 bg-white dark:bg-zinc-950">
               {messages.length === 0 ? (
@@ -1461,8 +1725,41 @@ export default function WorkerAiAssistant({
                         ) : (
                           <>
                             <SafeMarkdown text={m.content} />
-                            {ttsAvailable && (
-                              <div className="mt-1.5 flex justify-end" dir="ltr">
+                            <div className="mt-1.5 flex items-center justify-end gap-1.5" dir="ltr">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMessages((prev) =>
+                                    prev.map((x) => (x.id === m.id ? { ...x, feedback: "up" } : x)),
+                                  );
+                                }}
+                                title="Accurate reply"
+                                className={`rounded px-1 py-0.5 text-[10.5px] cursor-pointer ${
+                                  m.feedback === "up"
+                                    ? "bg-emerald-100 text-emerald-700"
+                                    : "text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                                }`}
+                              >
+                                👍
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMessages((prev) =>
+                                    prev.map((x) => (x.id === m.id ? { ...x, feedback: "down" } : x)),
+                                  );
+                                  setOpenFeedbackMsgIds((prev) => ({ ...prev, [m.id]: true }));
+                                }}
+                                title="Flag wrong reply / voice issue"
+                                className={`rounded px-1 py-0.5 text-[10.5px] cursor-pointer ${
+                                  m.feedback === "down"
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                                }`}
+                              >
+                                👎
+                              </button>
+                              {ttsAvailable && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1483,6 +1780,59 @@ export default function WorkerAiAssistant({
                                 >
                                   <span>{isSpeakingThis ? "⏹ Stop" : "🔊 Speak"}</span>
                                 </button>
+                              )}
+                            </div>
+                            {(openFeedbackMsgIds[m.id] || m.feedbackNote) && m.feedback === "down" && (
+                              <div dir="ltr" className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50/80 p-1.5 text-[10.5px]">
+                                {openFeedbackMsgIds[m.id] ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={feedbackDraftNotes[m.id] ?? m.feedbackNote ?? ""}
+                                      onChange={(e) =>
+                                        setFeedbackDraftNotes((prev) => ({
+                                          ...prev,
+                                          [m.id]: e.target.value,
+                                        }))
+                                      }
+                                      placeholder="What went wrong?"
+                                      className="flex-1 rounded border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] text-zinc-800"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const note = (
+                                          feedbackDraftNotes[m.id] ??
+                                          m.feedbackNote ??
+                                          ""
+                                        )
+                                          .trim()
+                                          .slice(0, 240);
+                                        setMessages((prev) =>
+                                          prev.map((x) =>
+                                            x.id === m.id
+                                              ? {
+                                                  ...x,
+                                                  feedback: "down",
+                                                  ...(note ? { feedbackNote: note } : {}),
+                                                }
+                                              : x,
+                                          ),
+                                        );
+                                        setOpenFeedbackMsgIds((prev) => ({
+                                          ...prev,
+                                          [m.id]: false,
+                                        }));
+                                        toast.success("Issue note saved");
+                                      }}
+                                      className="rounded bg-amber-600 px-2 py-0.5 text-[10px] font-bold text-white cursor-pointer"
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-amber-900">⚠ {m.feedbackNote}</span>
+                                )}
                               </div>
                             )}
                           </>
