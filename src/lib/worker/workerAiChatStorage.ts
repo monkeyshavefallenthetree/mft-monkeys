@@ -1,5 +1,6 @@
 "use client";
 
+import { getAuth } from "firebase/auth";
 import {
   collection,
   deleteDoc,
@@ -178,8 +179,38 @@ export async function saveWorkerAiSessionToCloud(
   session: SavedWorkerChatSession,
 ): Promise<void> {
   if (!session.ownerUid || session.messages.length === 0) return;
+  const clean = stripUndefinedDeep(session);
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await getAuth(db.app).currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch("/api/ai/worker/sessions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(clean),
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+          } | null;
+          if (json?.ok && json.configured && json.source === "supabase") {
+            return;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
-    await setDoc(doc(db, WORKER_AI_SESSIONS_COLLECTION, session.id), stripUndefinedDeep(session), {
+    await setDoc(doc(db, WORKER_AI_SESSIONS_COLLECTION, session.id), clean, {
       merge: true,
     });
   } catch {
@@ -192,6 +223,37 @@ export async function listWorkerAiSessionsFromCloud(
   ownerUid: string,
 ): Promise<SavedWorkerChatSession[]> {
   if (!ownerUid) return [];
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await getAuth(db.app).currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch("/api/ai/worker/sessions", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+            sessions?: SavedWorkerChatSession[];
+          } | null;
+          if (
+            json?.ok &&
+            json.configured &&
+            json.source === "supabase" &&
+            Array.isArray(json.sessions)
+          ) {
+            return json.sessions;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
     const q = query(
       collection(db, WORKER_AI_SESSIONS_COLLECTION),
@@ -230,6 +292,34 @@ export async function deleteWorkerAiSessionFromCloud(
   sessionId: string,
 ): Promise<void> {
   if (!sessionId) return;
+
+  if (typeof window !== "undefined") {
+    try {
+      const token = await getAuth(db.app).currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch(
+          `/api/ai/worker/sessions?id=${encodeURIComponent(sessionId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            configured?: boolean;
+            source?: string;
+          } | null;
+          if (json?.ok && json.configured && json.source === "supabase") {
+            return;
+          }
+        }
+      }
+    } catch {
+      /* fall through to Firestore fallback */
+    }
+  }
+
   try {
     await deleteDoc(doc(db, WORKER_AI_SESSIONS_COLLECTION, sessionId));
   } catch {

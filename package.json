@@ -7,9 +7,11 @@
     "build": "next build --webpack",
     "start": "next start -p 3002",
     "lint": "eslint",
-    "test": "node scripts/verify-worker-fixes.mts && node scripts/verify-worker-ai.mts && node scripts/verify-worker-tasks-ux.mts && node scripts/verify-canva-connect.mts"
+    "test": "node scripts/verify-worker-fixes.mts && node scripts/verify-worker-ai.mts && node scripts/verify-worker-tasks-ux.mts && node scripts/verify-canva-connect.mts && node scripts/verify-supabase-hybrid.mts"
   },
   "dependencies": {
+    "@supabase/ssr": "0.12.7",
+    "@supabase/supabase-js": "2.120.0",
     "@types/web-push": "^3.6.4",
     "firebase": "^12.11.0",
     "next": "^16.1.6",

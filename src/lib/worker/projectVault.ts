@@ -1023,6 +1023,25 @@ export async function createWorkerVaultItem(
     editHistory: [initialEntry],
   });
 
+  mirrorWorkerVaultToSupabase(db, {
+    id: docRef.id,
+    projectId,
+    projectName: input.projectName.trim() || "Project",
+    clientName: input.clientName?.trim() || null,
+    title: title.slice(0, 140),
+    url: safeUrl,
+    platform,
+    platformLabel,
+    category,
+    categoryLabel,
+    monthKey,
+    monthLabel,
+    description,
+    tags,
+    createdByName: byName,
+    updatedByName: byName,
+  });
+
   return docRef.id;
 }
 
@@ -1130,6 +1149,87 @@ export async function updateWorkerVaultItem(
     updatedAt: serverTimestamp(),
     editHistory: nextHistory,
   });
+
+  mirrorWorkerVaultToSupabase(db, {
+    id: existing.id,
+    projectId: existing.projectId,
+    projectName: existing.projectName,
+    clientName: existing.clientName ?? null,
+    title: title.slice(0, 140),
+    url: safeUrl,
+    platform,
+    platformLabel,
+    category,
+    categoryLabel,
+    monthKey,
+    monthLabel,
+    description,
+    tags,
+    createdByName: existing.createdByName || byName,
+    updatedByName: byName,
+  });
+}
+
+function mirrorWorkerVaultToSupabase(
+  db: Firestore,
+  payload: {
+    id: string;
+    projectId: string;
+    projectName?: string;
+    clientName?: string | null;
+    title: string;
+    url: string;
+    platform: VaultPlatform;
+    platformLabel?: string | null;
+    category: string;
+    categoryLabel: string;
+    monthKey: string;
+    monthLabel: string;
+    description?: string | null;
+    tags: string[];
+    createdByName?: string;
+    updatedByName?: string;
+  },
+) {
+  if (typeof window === "undefined") return;
+  if (!db || typeof db !== "object" || !("app" in db) || !db.app) return;
+  void (async () => {
+    const { getAuth } = await import("firebase/auth");
+    const token = await getAuth(db.app).currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    await fetch("/api/worker/vault-sync", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      }),
+    });
+  })().catch(() => {});
+}
+
+function mirrorWorkerVaultDeleteToSupabase(
+  db: Firestore,
+  id: string,
+  projectId: string,
+) {
+  if (typeof window === "undefined") return;
+  if (!db || typeof db !== "object" || !("app" in db) || !db.app) return;
+  void (async () => {
+    const { getAuth } = await import("firebase/auth");
+    const token = await getAuth(db.app).currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    const qs = new URLSearchParams({ id, projectId });
+    await fetch(`/api/worker/vault-sync?${qs.toString()}`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  })().catch(() => {});
 }
 
 export async function deleteWorkerVaultItem(
@@ -1138,4 +1238,5 @@ export async function deleteWorkerVaultItem(
   itemId: string,
 ): Promise<void> {
   await deleteDoc(doc(db, "projects", projectId, "vaultItems", itemId));
+  mirrorWorkerVaultDeleteToSupabase(db, itemId, projectId);
 }

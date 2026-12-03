@@ -9,16 +9,20 @@
  *   ONLY safe team-visible Vault fields (never internal admin emails or sensitive audit metadata).
  */
 
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { cairoDayGap } from "@/lib/worker/cairoTime";
 import {
   VAULT_CATEGORY_PRESETS,
+  formatVaultMonthLabel,
   mapVaultDoc,
   normalizeVaultCategorySlug,
   normalizeVaultMonthKey,
   normalizeVaultPlatform,
+  resolveVaultCategoryLabel,
   smartSearchVaultItems,
   type ProjectVaultItem,
 } from "@/lib/worker/projectVault";
+import { queryClientVaultIndex, type ClientVaultIndexRow } from "./supabaseServer";
 import type { AiToolDefinition, AiToolExecutor } from "./aiGateway";
 import {
   firestoreQueryCollectionGroup,
@@ -199,18 +203,71 @@ function decodeVaultRecords(
   return items;
 }
 
+function mapSupabaseWorkerVaultRow(
+  row: ClientVaultIndexRow,
+  projNameById: Map<string, string>,
+): ProjectVaultItem {
+  const platform = normalizeVaultPlatform(row.platform);
+  const category = normalizeVaultCategorySlug(row.category || "assets");
+  const monthKey = normalizeVaultMonthKey(row.month_key || "evergreen");
+  const resolvedName = row.project_name?.trim() || projNameById.get(row.project_id) || "Project";
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    projectName: resolvedName,
+    clientName: row.client_name ?? null,
+    platform,
+    platformLabel: row.platform_label ?? null,
+    category,
+    categoryLabel: resolveVaultCategoryLabel(category, row.category_label),
+    monthKey,
+    monthLabel: row.month_label || formatVaultMonthLabel(monthKey),
+    title: row.title,
+    url: row.url,
+    description: row.description ?? null,
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    createdByUid: "",
+    createdByEmail: "",
+    createdByName: row.created_by_name || "Team Member",
+    createdByRole: "worker",
+    createdAt: row.updated_at || null,
+    updatedByUid: "",
+    updatedByEmail: "",
+    updatedByName: row.updated_by_name || row.created_by_name || "Team Member",
+    updatedByRole: "worker",
+    updatedAt: row.updated_at || null,
+    editHistory: [],
+  };
+}
+
 export function createWorkerToolExecutor(params: {
   ctx: WorkerAiContext;
   auth: Pick<VerifiedWorkerAuth, "uid" | "idToken">;
   deps?: WorkerAuthDeps;
+  supabase?: SupabaseClient | null;
   /** Optional preloaded vault docs (for deterministic unit testing without live Firestore). */
   preloadedVaultDocs?: FirestoreDocRecord[];
 }): AiToolExecutor {
-  const { ctx, auth, deps = {}, preloadedVaultDocs } = params;
+  const { ctx, auth, deps = {}, supabase, preloadedVaultDocs } = params;
+  const projNameById = new Map<string, string>(ctx.projects.map((p) => [p.id, p.name]));
   let cachedVaultItems: ProjectVaultItem[] | null = null;
 
   const getVaultItems = async (): Promise<ProjectVaultItem[]> => {
     if (cachedVaultItems !== null) return cachedVaultItems;
+
+    if (preloadedVaultDocs === undefined || supabase !== undefined) {
+      const sbRes = await queryClientVaultIndex({
+        supabase,
+        env: deps.env,
+        fetchImpl: deps.fetchImpl,
+        limit: 300,
+      }).catch(() => ({ configured: false, rows: null }));
+      if (sbRes.rows && sbRes.rows.length > 0) {
+        cachedVaultItems = sbRes.rows.map((r) => mapSupabaseWorkerVaultRow(r, projNameById));
+        return cachedVaultItems;
+      }
+    }
+
     const docs =
       preloadedVaultDocs !== undefined
         ? preloadedVaultDocs
