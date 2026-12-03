@@ -2090,7 +2090,8 @@ export default function DashboardApp() {
       const autoClockedOut = runShiftLifecycleCheck(nowMs);
       if (autoClockedOut) return;
 
-      if (fb && nowMs - lastSyncRef.current > 15_000) {
+      const isVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      if (fb && isVisible && nowMs - lastSyncRef.current > 300_000) {
         lastSyncRef.current = nowMs;
         const maxAllowedMs = computeAllowedShiftMs(
           hrSettingsRef.current.standardHours || 8,
@@ -2261,6 +2262,9 @@ export default function DashboardApp() {
         if (autoClosed) return;
         const latestWs = sessionRef.current;
         if (!latestWs?.isActive) return;
+        // Throttle Firestore checkpoint writes on rapid tab/focus switches while still flushing on hide/close
+        const minGapMs = isWake ? 120_000 : 30_000;
+        if (nowMs - lastSyncRef.current <= minGapMs) return;
         lastSyncRef.current = nowMs;
         const maxAllowedMs = computeAllowedShiftMs(
           hrSettingsRef.current.standardHours || 8,

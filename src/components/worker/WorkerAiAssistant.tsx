@@ -59,6 +59,11 @@ import {
   workerArchiveStorageKey,
   type SavedWorkerChatSession,
 } from "@/lib/worker/workerAiChatStorage";
+import {
+  buildWorkerMemorySignature,
+  extractWorkerChatSessionMemory,
+  type WorkerChatSessionMemory,
+} from "@/lib/worker/workerAiChatMemory";
 import { WorkerAiReportCard } from "./WorkerAiReportCard";
 
 export const WORKER_AI_STORAGE_PREFIX = "mft_worker_ai_v1_";
@@ -404,11 +409,49 @@ export default function WorkerAiAssistant({
   const [projects, setProjects] = useState<ProjectRow[]>([]);
   const [creatingBatchMsgId, setCreatingBatchMsgId] = useState<string | null>(null);
 
-  // Saved multi-session archive & problem feedback state
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => createWorkerSessionId());
-  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => Date.now());
+  // Saved multi-session archive, per-chat isolated memory & problem feedback state
   const [savedSessions, setSavedSessions] = useState<SavedWorkerChatSession[]>(() =>
     uid ? loadLocalWorkerSessions(uid) : [],
+  );
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => {
+    if (uid && loadSavedMessages(uid).length > 0) {
+      const latest = loadLocalWorkerSessions(uid)[0];
+      if (latest?.id) return latest.id;
+    }
+    return createWorkerSessionId();
+  });
+  const [activeSessionCreatedAt, setActiveSessionCreatedAt] = useState<number>(() => {
+    if (uid && loadSavedMessages(uid).length > 0) {
+      const latest = loadLocalWorkerSessions(uid)[0];
+      if (latest?.createdAt) return latest.createdAt;
+    }
+    return Date.now();
+  });
+  const [loadedSessionMemory, setLoadedSessionMemory] = useState<WorkerChatSessionMemory | null>(() => {
+    if (uid && loadSavedMessages(uid).length > 0) {
+      return loadLocalWorkerSessions(uid)[0]?.memory ?? null;
+    }
+    return null;
+  });
+  const [sessionPinnedNotes, setSessionPinnedNotes] = useState<string[]>(() => {
+    if (uid && loadSavedMessages(uid).length > 0) {
+      return loadLocalWorkerSessions(uid)[0]?.memory?.pinnedNotes ?? [];
+    }
+    return [];
+  });
+  const [memoryOffset, setMemoryOffset] = useState(0);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryNoteInput, setMemoryNoteInput] = useState("");
+  const lastCloudSyncedSigRef = useRef<string>(
+    (() => {
+      if (!uid) return "";
+      const initialMsgs = loadSavedMessages(uid);
+      if (initialMsgs.length === 0) return "";
+      const latest = loadLocalWorkerSessions(uid)[0];
+      if (!latest?.id) return "";
+      const lastM = initialMsgs[initialMsgs.length - 1];
+      return `${latest.id}|${initialMsgs.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildWorkerMemorySignature(latest.memory)}`;
+    })(),
   );
   const [showHistory, setShowHistory] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<"all" | "flagged">("all");
@@ -500,11 +543,36 @@ export default function WorkerAiAssistant({
     };
   }, [open, uid, db]);
 
-  // Persist last 25 turns per uid in localStorage + multi-session archive & cloud sync
+  const activeSessionMemory = useMemo<WorkerChatSessionMemory | null>(() => {
+    const baseMemory: WorkerChatSessionMemory = {
+      summary: loadedSessionMemory?.summary || "",
+      facts: loadedSessionMemory?.facts ?? [],
+      pinnedNotes: sessionPinnedNotes,
+      activeTopics: loadedSessionMemory?.activeTopics ?? [],
+      updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
+    };
+    const slice = messages.slice(memoryOffset);
+    if (slice.length === 0) {
+      return sessionPinnedNotes.length > 0 || loadedSessionMemory ? baseMemory : null;
+    }
+    return extractWorkerChatSessionMemory(slice, baseMemory);
+  }, [loadedSessionMemory, sessionPinnedNotes, activeSessionCreatedAt, messages, memoryOffset]);
+
+  // Persist last 25 turns per uid in localStorage + multi-session archive & dirty-checked cloud sync
   useEffect(() => {
     if (!uid) return;
     saveMessages(uid, messages);
     if (messages.length === 0) return;
+    const baseMem: WorkerChatSessionMemory | null =
+      loadedSessionMemory || sessionPinnedNotes.length > 0
+        ? {
+            summary: loadedSessionMemory?.summary || "",
+            facts: loadedSessionMemory?.facts ?? [],
+            pinnedNotes: sessionPinnedNotes,
+            activeTopics: loadedSessionMemory?.activeTopics ?? [],
+            updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
+          }
+        : null;
     const sessionObj = buildSavedWorkerSession({
       id: activeSessionId,
       ownerUid: uid,
@@ -512,6 +580,8 @@ export default function WorkerAiAssistant({
       ownerName: workerFullName || workerFirstName,
       role: workerRole || "member",
       createdAt: activeSessionCreatedAt,
+      existingMemory: baseMem,
+      memoryOverride: activeSessionMemory,
       messages: messages.map((m) => ({
         id: m.id,
         role: m.role,
@@ -527,11 +597,32 @@ export default function WorkerAiAssistant({
     });
     const nextArchive = upsertLocalWorkerSession(uid, sessionObj);
     setSavedSessions(nextArchive);
+
+    const lastM = messages[messages.length - 1];
+    const nextSig = `${activeSessionId}|${messages.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildWorkerMemorySignature(sessionObj.memory)}`;
+    if (nextSig === lastCloudSyncedSigRef.current) {
+      return;
+    }
+
     const timer = window.setTimeout(() => {
+      lastCloudSyncedSigRef.current = nextSig;
       void saveWorkerAiSessionToCloud(db, sessionObj);
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [uid, messages, activeSessionId, activeSessionCreatedAt, db, workerEmail, workerFullName, workerFirstName, workerRole]);
+  }, [
+    uid,
+    messages,
+    activeSessionId,
+    activeSessionCreatedAt,
+    loadedSessionMemory,
+    sessionPinnedNotes,
+    activeSessionMemory,
+    db,
+    workerEmail,
+    workerFullName,
+    workerFirstName,
+    workerRole,
+  ]);
 
   // Pre-warm speechSynthesis voices list on browsers that populate asynchronously
   useEffect(() => {
@@ -923,6 +1014,8 @@ export default function WorkerAiAssistant({
             history: historyPayload,
             dialect: dialectRef.current,
             voiceMode: useVoiceMode,
+            sessionId: activeSessionId,
+            ...(activeSessionMemory ? { sessionMemory: activeSessionMemory } : {}),
           }),
         });
 
@@ -977,7 +1070,17 @@ export default function WorkerAiAssistant({
         }
       }
     },
-    [auth, autoSpeak, currentTab, messages, sending, speakAssistantReply, workerDepartment],
+    [
+      activeSessionId,
+      activeSessionMemory,
+      auth,
+      autoSpeak,
+      currentTab,
+      messages,
+      sending,
+      speakAssistantReply,
+      workerDepartment,
+    ],
   );
 
   const transcribeRecordedBlob = useCallback(
@@ -1378,22 +1481,27 @@ export default function WorkerAiAssistant({
                 >
                   🕘 History{savedSessions.length > 0 ? ` (${savedSessions.length})` : ""}
                 </button>
-                {messages.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      stopAllVoiceActivity({ disableHandsFree: true });
-                      setMessages([]);
-                      setErrorText(null);
-                      setActiveSessionId(createWorkerSessionId());
-                      setActiveSessionCreatedAt(Date.now());
-                    }}
-                    title="Save current chat & start a fresh session"
-                    className="rounded-lg px-2 py-1 text-[11px] font-semibold text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-white cursor-pointer"
-                  >
-                    + New
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopAllVoiceActivity({ disableHandsFree: true });
+                    lastCloudSyncedSigRef.current = "";
+                    setMessages([]);
+                    setErrorText(null);
+                    setLoadedSessionMemory(null);
+                    setSessionPinnedNotes([]);
+                    setMemoryOffset(0);
+                    setMemoryNoteInput("");
+                    setMemoryOpen(false);
+                    setShowHistory(false);
+                    setActiveSessionId(createWorkerSessionId());
+                    setActiveSessionCreatedAt(Date.now());
+                  }}
+                  title="Start a new isolated chat with fresh memory"
+                  className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 cursor-pointer"
+                >
+                  + New Chat
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1577,6 +1685,9 @@ export default function WorkerAiAssistant({
                         if (!q) return true;
                         const hay = [
                           s.title,
+                          s.memorySummary ?? "",
+                          ...(s.memory?.facts ?? []),
+                          ...(s.memory?.pinnedNotes ?? []),
                           ...s.messages.map((m) => `${m.content} ${m.feedbackNote ?? ""}`),
                         ]
                           .join(" ")
@@ -1590,7 +1701,11 @@ export default function WorkerAiAssistant({
                           </p>
                         );
                       }
-                      return filtered.map((s) => (
+                      return filtered.map((s) => {
+                        const memCount =
+                          (s.memory?.facts?.length ?? 0) + (s.memory?.pinnedNotes?.length ?? 0);
+                        const memSnippet = s.memorySummary || s.memory?.summary || "";
+                        return (
                         <div
                           key={s.id}
                           className={`flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
@@ -1603,22 +1718,26 @@ export default function WorkerAiAssistant({
                             type="button"
                             onClick={() => {
                               stopAllVoiceActivity({ disableHandsFree: true });
+                              const sliced = s.messages.slice(-MAX_STORED_TURNS).map((msg) => ({
+                                id: msg.id,
+                                role: msg.role,
+                                content: msg.content,
+                                createdAt: msg.createdAt,
+                                mode: msg.mode,
+                                blocked: msg.blocked,
+                                actions: msg.actions,
+                                inputSource: msg.inputSource,
+                                feedback: msg.feedback,
+                                feedbackNote: msg.feedbackNote,
+                              }));
+                              const lastM = sliced[sliced.length - 1];
+                              lastCloudSyncedSigRef.current = `${s.id}|${sliced.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildWorkerMemorySignature(s.memory)}`;
                               setActiveSessionId(s.id);
                               setActiveSessionCreatedAt(s.createdAt || Date.now());
-                              setMessages(
-                                s.messages.slice(-MAX_STORED_TURNS).map((msg) => ({
-                                  id: msg.id,
-                                  role: msg.role,
-                                  content: msg.content,
-                                  createdAt: msg.createdAt,
-                                  mode: msg.mode,
-                                  blocked: msg.blocked,
-                                  actions: msg.actions,
-                                  inputSource: msg.inputSource,
-                                  feedback: msg.feedback,
-                                  feedbackNote: msg.feedbackNote,
-                                })),
-                              );
+                              setLoadedSessionMemory(s.memory ?? null);
+                              setSessionPinnedNotes(s.memory?.pinnedNotes ?? []);
+                              setMemoryOffset(0);
+                              setMessages(sliced);
                               setShowHistory(false);
                             }}
                             className="min-w-0 flex-1 text-left cursor-pointer"
@@ -1627,6 +1746,11 @@ export default function WorkerAiAssistant({
                               <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
                                 {s.title}
                               </span>
+                              {memCount > 0 && (
+                                <span className="shrink-0 rounded-full bg-violet-100 px-1.5 font-mono text-[9px] font-semibold text-violet-800 dark:bg-violet-900/40 dark:text-violet-300">
+                                  🧠 {memCount}
+                                </span>
+                              )}
                               {(s.flaggedCount ?? 0) > 0 && (
                                 <span className="shrink-0 rounded-full bg-amber-100 px-1.5 font-mono text-[9px] font-bold text-amber-800">
                                   ⚠ {s.flaggedCount}
@@ -1636,6 +1760,11 @@ export default function WorkerAiAssistant({
                             <p className="truncate text-[10px] text-zinc-500">
                               {new Date(s.updatedAt).toLocaleString()} · {s.messageCount} msgs
                             </p>
+                            {memSnippet && (
+                              <p className="truncate text-[10px] text-violet-700 dark:text-violet-300">
+                                🧠 {memSnippet}
+                              </p>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1644,7 +1773,11 @@ export default function WorkerAiAssistant({
                               setSavedSessions((prev) => prev.filter((x) => x.id !== s.id));
                               void deleteWorkerAiSessionFromCloud(db, s.id);
                               if (s.id === activeSessionId) {
+                                lastCloudSyncedSigRef.current = "";
                                 setMessages([]);
+                                setLoadedSessionMemory(null);
+                                setSessionPinnedNotes([]);
+                                setMemoryOffset(0);
                                 setActiveSessionId(createWorkerSessionId());
                                 setActiveSessionCreatedAt(Date.now());
                               }
@@ -1655,10 +1788,136 @@ export default function WorkerAiAssistant({
                             🗑
                           </button>
                         </div>
-                      ));
+                        );
+                      });
                     })()
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* Per-Chat Isolated Memory Bar */}
+            {!showHistory && (
+              <div className="border-b border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMemoryOpen((v) => !v)}
+                    className="flex min-w-0 items-center gap-1.5 text-left text-[11px] font-semibold text-zinc-700 hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white cursor-pointer"
+                  >
+                    <span>🧠 Chat Memory</span>
+                    <span className="rounded-full bg-violet-100 px-1.5 py-0.2 font-mono text-[9.5px] font-bold text-violet-800 dark:bg-violet-900/50 dark:text-violet-300">
+                      {(activeSessionMemory?.facts.length ?? 0) +
+                        (activeSessionMemory?.pinnedNotes?.length ?? 0)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMemoryOpen((v) => !v)}
+                    className="text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+                  >
+                    {memoryOpen ? "Hide" : "Inspect"}
+                  </button>
+                </div>
+                {memoryOpen && (
+                  <div className="mt-2 space-y-2 border-t border-zinc-200/70 pt-2 dark:border-zinc-800">
+                    <p className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                      {activeSessionMemory?.summary
+                        ? activeSessionMemory.summary
+                        : "Isolated memory for this chat only. Pin a reminder or keep chatting to retain context here."}
+                    </p>
+                    {activeSessionMemory?.pinnedNotes && activeSessionMemory.pinnedNotes.length > 0 && (
+                      <div className="space-y-1">
+                        {activeSessionMemory.pinnedNotes.map((note, idx) => (
+                          <div
+                            key={`wpin-${idx}`}
+                            className="flex items-center justify-between gap-2 rounded-md border border-violet-200/80 bg-violet-50/70 px-2 py-1 text-[10.5px] text-violet-950 dark:border-violet-800/60 dark:bg-violet-950/30 dark:text-violet-200"
+                          >
+                            <span className="min-w-0 break-words">{note}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSessionPinnedNotes((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="shrink-0 text-[11px] font-bold text-violet-500 hover:text-red-600 cursor-pointer"
+                              title="Remove note"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {activeSessionMemory?.facts && activeSessionMemory.facts.length > 0 && (
+                      <ul className="max-h-20 space-y-1 overflow-y-auto pr-1 text-[10.5px] text-zinc-700 dark:text-zinc-300">
+                        {activeSessionMemory.facts.map((fact, idx) => (
+                          <li
+                            key={`wfact-${idx}`}
+                            className="rounded border border-zinc-200/70 bg-white px-2 py-1 dark:border-zinc-800 dark:bg-zinc-950"
+                          >
+                            {fact}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={memoryNoteInput}
+                        onChange={(e) => setMemoryNoteInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            const clean = memoryNoteInput.replace(/\s+/g, " ").trim().slice(0, 160);
+                            if (!clean) return;
+                            setSessionPinnedNotes((prev) =>
+                              prev.some((n) => n.toLowerCase() === clean.toLowerCase())
+                                ? prev
+                                : [clean, ...prev].slice(0, 6),
+                            );
+                            setMemoryNoteInput("");
+                            toast.success("Pinned to this chat's memory");
+                          }
+                        }}
+                        maxLength={160}
+                        placeholder="Remember note for this chat…"
+                        className="flex-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[10.5px] text-zinc-800 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                      />
+                      <button
+                        type="button"
+                        disabled={!memoryNoteInput.trim()}
+                        onClick={() => {
+                          const clean = memoryNoteInput.replace(/\s+/g, " ").trim().slice(0, 160);
+                          if (!clean) return;
+                          setSessionPinnedNotes((prev) =>
+                            prev.some((n) => n.toLowerCase() === clean.toLowerCase())
+                              ? prev
+                              : [clean, ...prev].slice(0, 6),
+                          );
+                          setMemoryNoteInput("");
+                          toast.success("Pinned to this chat's memory");
+                        }}
+                        className="rounded-md bg-violet-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-violet-700 disabled:opacity-40 cursor-pointer"
+                      >
+                        Save
+                      </button>
+                      {activeSessionMemory && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoadedSessionMemory(null);
+                            setSessionPinnedNotes([]);
+                            setMemoryOffset(messages.length);
+                            toast.success("Memory cleared for this chat");
+                          }}
+                          className="rounded-md border border-zinc-300 px-2 py-1 text-[10px] font-semibold text-zinc-600 hover:border-red-300 hover:text-red-600 dark:border-zinc-700 dark:text-zinc-300 cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

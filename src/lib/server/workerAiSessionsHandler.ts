@@ -9,12 +9,17 @@
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  extractWorkerChatSessionMemory,
+  sanitizeWorkerChatMemory,
+} from "@/lib/worker/workerAiChatMemory";
 import type { SavedWorkerChatMessage, SavedWorkerChatSession } from "@/lib/worker/workerAiChatStorage";
 import {
   extractBearerToken,
   verifyApprovedWorkerToken,
   type WorkerAuthDeps,
 } from "@/lib/server/workerAiAuth";
+import { checkWorkerInputGuard } from "@/lib/server/workerAiGuard";
 import {
   buildBilingualSearchText,
   getSupabaseServerClient,
@@ -44,6 +49,8 @@ interface DbWorkerSessionRow {
   message_count: number;
   flagged_count: number;
   last_preview: string;
+  memory_summary?: string | null;
+  memory?: unknown;
   messages: unknown;
   created_at: string;
   updated_at: string;
@@ -107,6 +114,15 @@ function mapDbRowToWorkerSession(row: DbWorkerSessionRow): SavedWorkerChatSessio
     row.updated_at,
     messages[messages.length - 1]?.createdAt ?? createdAt,
   );
+  const memory = sanitizeWorkerChatMemory(row.memory, {
+    stripBlocked: (t) => checkWorkerInputGuard(t).blocked,
+  });
+  const rawSummary =
+    typeof row.memory_summary === "string" && row.memory_summary.trim()
+      ? row.memory_summary.trim()
+      : "";
+  const safeSummary =
+    rawSummary && !checkWorkerInputGuard(rawSummary).blocked ? rawSummary : memory?.summary;
   return {
     id: String(row.id),
     app: "worker",
@@ -122,6 +138,8 @@ function mapDbRowToWorkerSession(row: DbWorkerSessionRow): SavedWorkerChatSessio
       : messages.length,
     flaggedCount: Number.isFinite(row.flagged_count) ? Number(row.flagged_count) : 0,
     lastPreview: String(row.last_preview || ""),
+    ...(safeSummary ? { memorySummary: safeSummary } : {}),
+    ...(memory ? { memory } : {}),
     messages,
   };
 }
@@ -157,7 +175,7 @@ export async function handleWorkerAiSessionsGet(params: {
     let q = sb
       .from("ai_chat_sessions")
       .select(
-        "id, app, owner_uid, owner_email, owner_name, role, title, message_count, flagged_count, last_preview, messages, created_at, updated_at",
+        "id, app, owner_uid, owner_email, owner_name, role, title, message_count, flagged_count, last_preview, memory_summary, memory, messages, created_at, updated_at",
       )
       .eq("owner_uid", auth.uid)
       .eq("app", "worker");
@@ -283,10 +301,36 @@ export async function handleWorkerAiSessionsPost(params: {
     const ownerName = `${first} ${last}`.trim() || auth.email || "Team Member";
     const workerRole = String(auth.workerDoc.role || "member");
 
+    const stripBlocked = (t: string) => Boolean(checkWorkerInputGuard(t).blocked);
+    const explicitMemoryReset =
+      rec.memory === null ||
+      (rec.memory !== undefined &&
+        typeof rec.memory === "object" &&
+        !Array.isArray(rec.memory) &&
+        Object.keys(rec.memory as Record<string, unknown>).length === 0);
+    const incomingMemory = explicitMemoryReset
+      ? undefined
+      : sanitizeWorkerChatMemory(rec.memory, { stripBlocked });
+    const derivedMemory = explicitMemoryReset
+      ? null
+      : extractWorkerChatSessionMemory(messages, incomingMemory, { stripBlocked });
+    const rawMemorySummary =
+      !explicitMemoryReset && typeof rec.memorySummary === "string" && rec.memorySummary.trim()
+        ? rec.memorySummary.trim().slice(0, 400)
+        : "";
+    const memorySummary = explicitMemoryReset
+      ? ""
+      : rawMemorySummary && !stripBlocked(rawMemorySummary)
+        ? rawMemorySummary
+        : (derivedMemory?.summary ?? "").slice(0, 400);
+
     const searchText = buildBilingualSearchText([
       derivedTitle,
       lastPreview,
       ownerName,
+      memorySummary,
+      ...(derivedMemory?.facts ?? []),
+      ...(derivedMemory?.pinnedNotes ?? []),
       ...messages.map((m) => `${m.content} ${m.feedbackNote || ""}`),
     ]);
 
@@ -302,6 +346,8 @@ export async function handleWorkerAiSessionsPost(params: {
         message_count: messages.length,
         flagged_count: flaggedCount,
         last_preview: lastPreview,
+        memory_summary: memorySummary,
+        memory: derivedMemory ?? {},
         messages,
         search_text: searchText,
         created_at: new Date(createdAtMs).toISOString(),

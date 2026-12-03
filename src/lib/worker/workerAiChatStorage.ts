@@ -13,6 +13,11 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import type { WorkerAiAction } from "@/lib/server/workerAiTypes";
+import {
+  extractWorkerChatSessionMemory,
+  sanitizeWorkerChatMemory,
+  type WorkerChatSessionMemory,
+} from "@/lib/worker/workerAiChatMemory";
 
 export const WORKER_AI_SESSIONS_COLLECTION = "aiChatSessions";
 const MAX_LOCAL_SESSIONS = 30;
@@ -44,6 +49,8 @@ export interface SavedWorkerChatSession {
   messageCount: number;
   flaggedCount: number;
   lastPreview: string;
+  memorySummary?: string;
+  memory?: WorkerChatSessionMemory | null;
   messages: SavedWorkerChatMessage[];
 }
 
@@ -80,6 +87,8 @@ export function buildSavedWorkerSession(params: {
   ownerName?: string;
   role?: string;
   createdAt?: number;
+  existingMemory?: WorkerChatSessionMemory | null;
+  memoryOverride?: WorkerChatSessionMemory | null;
   messages: SavedWorkerChatMessage[];
 }): SavedWorkerChatSession {
   const trimmed = params.messages.slice(-MAX_MESSAGES_PER_SESSION);
@@ -91,6 +100,10 @@ export function buildSavedWorkerSession(params: {
   const title = rawTitle.length > 64 ? `${rawTitle.slice(0, 61)}…` : rawTitle;
   const flaggedCount = trimmed.filter((m) => m.feedback === "down").length;
   const lastPreview = lastMsg ? lastMsg.content.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  const memory =
+    params.memoryOverride !== undefined
+      ? params.memoryOverride
+      : extractWorkerChatSessionMemory(trimmed, params.existingMemory);
 
   return stripUndefinedDeep({
     id: params.id,
@@ -105,6 +118,8 @@ export function buildSavedWorkerSession(params: {
     messageCount: trimmed.length,
     flaggedCount,
     lastPreview,
+    memorySummary: memory?.summary ?? "",
+    memory: memory ?? null,
     messages: trimmed,
   });
 }
@@ -265,6 +280,11 @@ export async function listWorkerAiSessionsFromCloud(
     snap.forEach((d) => {
       const data = d.data() as Partial<SavedWorkerChatSession>;
       if (!data || data.app !== "worker" || !Array.isArray(data.messages)) return;
+      const mem = sanitizeWorkerChatMemory(data.memory);
+      const memSummary =
+        typeof data.memorySummary === "string" && data.memorySummary.trim()
+          ? data.memorySummary.trim()
+          : mem?.summary;
       out.push({
         id: d.id,
         app: "worker",
@@ -278,6 +298,8 @@ export async function listWorkerAiSessionsFromCloud(
         messageCount: Number(data.messageCount ?? data.messages.length),
         flaggedCount: Number(data.flaggedCount ?? 0),
         lastPreview: String(data.lastPreview ?? ""),
+        ...(memSummary ? { memorySummary: memSummary } : {}),
+        ...(mem ? { memory: mem } : {}),
         messages: data.messages as SavedWorkerChatMessage[],
       });
     });

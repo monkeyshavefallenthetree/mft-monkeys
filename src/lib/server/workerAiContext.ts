@@ -1025,7 +1025,7 @@ export function serializeWorkerContextForPrompt(ctx: WorkerAiContext): string {
  */
 export function buildWorkerSystemPrompt(
   ctx: WorkerAiContext,
-  opts?: { dialect?: WorkerVoiceDialect; voiceMode?: boolean },
+  opts?: { dialect?: WorkerVoiceDialect; voiceMode?: boolean; sessionMemoryBlock?: string },
 ): string {
   const snapshot = serializeWorkerContextForPrompt(ctx);
   const voiceGuidance = opts?.voiceMode
@@ -1065,6 +1065,7 @@ export function buildWorkerSystemPrompt(
     "STYLE:",
     dialectGuidance,
     voiceGuidance,
+    ...(opts?.sessionMemoryBlock ? ["", opts.sessionMemoryBlock] : []),
     "",
     `MY_DATA (Cairo ${ctx.todayCairoYmd} ${ctx.currentCairoTime}):`,
     snapshot,

@@ -19,6 +19,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cairoYmd } from "@/lib/worker/cairoTime";
 import {
+  formatWorkerMemoryForPrompt,
+  sanitizeWorkerChatMemory,
+} from "@/lib/worker/workerAiChatMemory";
+import {
   callAiGatewayWithTools,
   extractMftActionsBlock,
   type AiChatMessage,
@@ -286,12 +290,20 @@ export async function handleWorkerAiRequest(
     return NextResponse.json(payload, { status: 200, headers: { "Cache-Control": "no-store" } });
   }
   const safeHistory = historyGuard.history;
+  const sessionMemory = sanitizeWorkerChatMemory(body.sessionMemory, {
+    stripBlocked: (t) => Boolean(checkWorkerInputGuard(t).blocked),
+  });
+  const sessionMemoryBlock = formatWorkerMemoryForPrompt(sessionMemory);
 
   // 5. Load strictly self-scoped context for verified auth.uid
   const ctx = await loadWorkerAiContext(auth, currentTab, { fetchImpl, env, nowMs });
 
   // 6. Try free AI gateway chain WITH native self-scoped read tools (custom -> opencode -> gemini -> groq -> openrouter)
-  const systemPrompt = buildWorkerSystemPrompt(ctx, { dialect, voiceMode });
+  const systemPrompt = buildWorkerSystemPrompt(ctx, {
+    dialect,
+    voiceMode,
+    sessionMemoryBlock: sessionMemoryBlock || undefined,
+  });
   const messages: AiChatMessage[] = [...safeHistory, { role: "user", content: message }];
   const executeTool = createWorkerToolExecutor({
     ctx,
