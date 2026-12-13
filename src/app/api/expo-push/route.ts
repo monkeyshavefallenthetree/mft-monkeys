@@ -1,10 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
+import { extractBearerToken, verifyApprovedWorkerToken } from "@/lib/server/workerAiAuth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 const EXPO_TOKEN_RE = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
+const MAX_MESSAGES_PER_REQUEST = 50;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_CALLS = 60;
+const uidRateBuckets = new Map<string, number[]>();
+
+function checkRateLimit(uid: string): boolean {
+  const now = Date.now();
+  const prev = (uidRateBuckets.get(uid) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (prev.length >= RATE_LIMIT_MAX_CALLS) {
+    uidRateBuckets.set(uid, prev);
+    return false;
+  }
+  prev.push(now);
+  uidRateBuckets.set(uid, prev);
+  return true;
+}
 
 interface RawExpoMessage {
   to?: string;
@@ -35,8 +52,22 @@ interface ExpoTicket {
  */
 export async function POST(req: NextRequest) {
   try {
+    const auth = await verifyApprovedWorkerToken(extractBearerToken(req.headers.get("authorization")));
+    if (!auth.ok) {
+      return NextResponse.json({ ok: false, error: auth.error }, { status: auth.status });
+    }
+    if (!checkRateLimit(auth.uid)) {
+      return NextResponse.json({ ok: false, error: "Too many push requests. Please slow down." }, { status: 429 });
+    }
+
     const body = (await req.json()) as { messages?: RawExpoMessage[] };
     const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
+    if (rawMessages.length > MAX_MESSAGES_PER_REQUEST) {
+      return NextResponse.json(
+        { ok: false, error: `Too many messages (max ${MAX_MESSAGES_PER_REQUEST})` },
+        { status: 400 },
+      );
+    }
 
     const validMessages = rawMessages
       .filter((m) => m && typeof m.to === "string" && EXPO_TOKEN_RE.test(m.to.trim()))

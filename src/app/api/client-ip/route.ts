@@ -15,13 +15,16 @@ function isLocalOrPrivateIp(ip: string): boolean {
 
 export async function GET(req: NextRequest) {
   const headerIp =
-    cleanIp(req.headers.get("cf-connecting-ip")) ||
     cleanIp(req.headers.get("x-vercel-forwarded-for")) ||
+    cleanIp(req.headers.get("cf-connecting-ip")) ||
     cleanIp(req.headers.get("x-forwarded-for")) ||
     cleanIp(req.headers.get("x-real-ip"));
 
   if (headerIp && !isLocalOrPrivateIp(headerIp)) {
-    return NextResponse.json({ ip: headerIp, source: "headers" });
+    return NextResponse.json(
+      { ip: headerIp, source: "headers" },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   // Fallback for local dev or private proxy: resolve public router IP via ipify

@@ -809,50 +809,144 @@ await test("webPush.ts preserves native Expo tokens and reads legacy webp: witho
   assert.equal(extractWebPushSubscriptions(legacyData).length, 1);
 });
 
-await test("/api/web-push GET validates VAPID keypair & POST validates input cleanly", async () => {
-  const getRes = await webPushRoute.GET();
-  assert.equal(getRes.status, 200);
-  const getJson = (await getRes.json()) as { publicKey: string; vapidValid: boolean };
-  assert.equal(getJson.vapidValid, true);
-  assert.ok(getJson.publicKey.length > 40);
-
-  const badReq = new NextRequest("http://localhost:3002/api/web-push", {
-    method: "POST",
-    body: JSON.stringify({ subscriptions: [], payload: {} }),
-    headers: { "Content-Type": "application/json" },
-  });
-  const badRes = await webPushRoute.POST(badReq);
-  assert.equal(badRes.status, 400);
-
-  const emptyReq = new NextRequest("http://localhost:3002/api/web-push", {
-    method: "POST",
-    body: JSON.stringify({ subscriptions: [], payload: { title: "Test", body: "Hello" } }),
-    headers: { "Content-Type": "application/json" },
-  });
-  const emptyRes = await webPushRoute.POST(emptyReq);
-  assert.equal(emptyRes.status, 200);
-  const emptyJson = (await emptyRes.json()) as { sent: number; failed: number; goneEndpoints: string[] };
-  assert.equal(emptyJson.sent, 0);
-  assert.deepEqual(emptyJson.goneEndpoints, []);
-});
-
-await test("/api/expo-push POST normalizes Android/iOS closed-app fields, filters invalid tokens & returns DeviceNotRegistered", async () => {
+await test("/api/web-push enforces approved-worker auth, fails closed without VAPID_PRIVATE_KEY, blocks SSRF endpoints & validates input", async () => {
+  const cryptoMod = await import("node:crypto");
   const origFetch = globalThis.fetch;
-  let capturedBody: any = null;
-  globalThis.fetch = (async (_url: any, init: any) => {
-    capturedBody = JSON.parse(String(init?.body || "[]"));
-    return new Response(
-      JSON.stringify({
-        data: [
-          { status: "ok", id: "ticket-1" },
-          { status: "error", message: "Not registered", details: { error: "DeviceNotRegistered" } },
-        ],
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } },
-    );
-  }) as typeof fetch;
+  const origPub = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+  const origPriv = process.env.VAPID_PRIVATE_KEY;
 
   try {
+    // 1) Missing VAPID_PRIVATE_KEY must report vapidValid=false (no hardcoded private key!)
+    delete process.env.VAPID_PRIVATE_KEY;
+    const uncfgGet = await webPushRoute.GET();
+    assert.equal(uncfgGet.status, 200);
+    const uncfgJson = (await uncfgGet.json()) as { publicKey: string; vapidValid: boolean };
+    assert.equal(uncfgJson.vapidValid, false);
+
+    // 2) Unauthenticated POST must return 401
+    const unauthReq = new NextRequest("http://localhost:3002/api/web-push", {
+      method: "POST",
+      body: JSON.stringify({ subscriptions: [], payload: { title: "Hi", body: "No auth" } }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const unauthRes = await webPushRoute.POST(unauthReq);
+    assert.equal(unauthRes.status, 401);
+
+    // 3) Configure ephemeral test P-256 VAPID keypair + mock approved worker token
+    const ecdh = cryptoMod.createECDH("prime256v1");
+    ecdh.generateKeys();
+    const toB64Url = (buf: Buffer) =>
+      buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY = toB64Url(ecdh.getPublicKey());
+    process.env.VAPID_PRIVATE_KEY = toB64Url(ecdh.getPrivateKey());
+
+    const getRes = await webPushRoute.GET();
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as { publicKey: string; vapidValid: boolean };
+    assert.equal(getJson.vapidValid, true);
+    assert.ok(getJson.publicKey.length > 40);
+
+    globalThis.fetch = (async (url: unknown) => {
+      const s = String(url);
+      if (s.includes("accounts:lookup")) {
+        return new Response(JSON.stringify({ users: [{ localId: "worker_1", email: "worker@mft.com" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (s.includes("/documents/workers/worker_1")) {
+        return new Response(
+          JSON.stringify({ name: "projects/p/databases/(default)/documents/workers/worker_1", fields: { status: { stringValue: "approved" } } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Authorization: "Bearer valid-approved-worker-token-1234567890",
+    };
+
+    const badReq = new NextRequest("http://localhost:3002/api/web-push", {
+      method: "POST",
+      body: JSON.stringify({ subscriptions: [], payload: {} }),
+      headers: authHeaders,
+    });
+    const badRes = await webPushRoute.POST(badReq);
+    assert.equal(badRes.status, 400);
+
+    // 4) SSRF endpoint targeting internal metadata / localhost must be rejected with 400
+    const ssrfReq = new NextRequest("http://localhost:3002/api/web-push", {
+      method: "POST",
+      body: JSON.stringify({
+        subscriptions: [{ endpoint: "http://169.254.169.254/latest/meta-data/", keys: { p256dh: "k", auth: "a" } }],
+        payload: { title: "SSRF", body: "Blocked" },
+      }),
+      headers: authHeaders,
+    });
+    const ssrfRes = await webPushRoute.POST(ssrfReq);
+    assert.equal(ssrfRes.status, 400);
+
+    const emptyReq = new NextRequest("http://localhost:3002/api/web-push", {
+      method: "POST",
+      body: JSON.stringify({ subscriptions: [], payload: { title: "Test", body: "Hello" } }),
+      headers: authHeaders,
+    });
+    const emptyRes = await webPushRoute.POST(emptyReq);
+    assert.equal(emptyRes.status, 200);
+    const emptyJson = (await emptyRes.json()) as { sent: number; failed: number; goneEndpoints: string[] };
+    assert.equal(emptyJson.sent, 0);
+    assert.deepEqual(emptyJson.goneEndpoints, []);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origPub === undefined) delete process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+    else process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY = origPub;
+    if (origPriv === undefined) delete process.env.VAPID_PRIVATE_KEY;
+    else process.env.VAPID_PRIVATE_KEY = origPriv;
+  }
+});
+
+await test("/api/expo-push POST enforces auth, normalizes Android/iOS closed-app fields, filters invalid tokens & returns DeviceNotRegistered", async () => {
+  const origFetch = globalThis.fetch;
+  let capturedBody: any = null;
+
+  try {
+    // 1) Unauthenticated request must return 401
+    const unauthReq = new NextRequest("http://localhost:3002/api/expo-push", {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ to: "ExponentPushToken[good-ios]", title: "Hi", body: "No auth" }] }),
+      headers: { "Content-Type": "application/json" },
+    });
+    const unauthRes = await expoPushRoute.POST(unauthReq);
+    assert.equal(unauthRes.status, 401);
+
+    globalThis.fetch = (async (url: any, init: any) => {
+      const s = String(url);
+      if (s.includes("accounts:lookup")) {
+        return new Response(JSON.stringify({ users: [{ localId: "worker_1", email: "worker@mft.com" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (s.includes("/documents/workers/worker_1")) {
+        return new Response(
+          JSON.stringify({ name: "projects/p/databases/(default)/documents/workers/worker_1", fields: { status: { stringValue: "approved" } } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      capturedBody = JSON.parse(String(init?.body || "[]"));
+      return new Response(
+        JSON.stringify({
+          data: [
+            { status: "ok", id: "ticket-1" },
+            { status: "error", message: "Not registered", details: { error: "DeviceNotRegistered" } },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
     const req = new NextRequest("http://localhost:3002/api/expo-push", {
       method: "POST",
       body: JSON.stringify({
@@ -862,7 +956,10 @@ await test("/api/expo-push POST normalizes Android/iOS closed-app fields, filter
           { to: "ExpoPushToken[stale-android]", title: "Shift Alert", body: "Clock out", urgent: false },
         ],
       }),
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid-approved-worker-token-1234567890",
+      },
     });
     const res = await expoPushRoute.POST(req);
     assert.equal(res.status, 200);

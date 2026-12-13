@@ -20,6 +20,7 @@ import {
   createDecipheriv,
   createHash,
   randomBytes,
+  timingSafeEqual,
 } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
@@ -31,7 +32,7 @@ import {
   type CanvaDesignItem,
   type CanvaFolderItem,
 } from "@/lib/worker/canvaShared";
-import { isWorkerAdminOrAccountManager, sanitizeHttpUrl } from "@/lib/worker/tasks";
+import { sanitizeHttpUrl } from "@/lib/worker/tasks";
 import {
   firestoreGetDocument,
   getFirebaseApiKey,
@@ -336,11 +337,53 @@ function appendSetCookies(res: NextResponse, cookies: string[]): NextResponse {
 
 /* ─────────────────────────── Worker & Admin/AM Auth Gate ─────────────────────────── */
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+function parseServerEmailSet(raw: string | undefined, defaults: string[]): Set<string> {
+  const set = new Set<string>(defaults.map((e) => e.trim().toLowerCase()));
+  for (const part of (raw ?? "").split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  return set;
+}
+
+function isVerifiedAdminOrAm(
+  email: string,
+  customAttributesRaw?: string | null,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const cleanEmail = (email || "").trim().toLowerCase();
+  const superEmails = parseServerEmailSet(env.ADMIN_SUPER_EMAILS, ["admin@mft.com"]);
+  const opsEmails = parseServerEmailSet(env.ADMIN_OPS_EMAILS, ["doaa@mft.com", "gloria@mft.com"]);
+  if (superEmails.has(cleanEmail) || opsEmails.has(cleanEmail)) return true;
+
+  if (customAttributesRaw) {
+    try {
+      const claims = JSON.parse(customAttributesRaw) as { admin?: boolean; role?: string };
+      if (claims?.admin === true || claims?.role === "super_admin" || claims?.role === "ops_admin") {
+        return true;
+      }
+    } catch {
+      /* ignore malformed customAttributes */
+    }
+  }
+  return false;
+}
+
 /**
  * Verifies the Firebase Bearer ID token and authorizes:
  * 1. Approved workers (`workers/{uid}.status === "approved"`), OR
- * 2. Admin / Account Manager emails (`isWorkerAdminOrAccountManager`), even when
- *    `workers/{uid}` is absent (404) or not yet marked approved.
+ * 2. Verified Admin / Account Managers derived STRICTLY from Firebase custom claims or server
+ *    email allowlists (NEVER from self-asserted `workers/{uid}.role`!).
  * Strictly blocks unauthenticated (`401`) and pending/rejected non-admin users (`403`).
  */
 export async function verifyCanvaActorToken(
@@ -358,6 +401,7 @@ export async function verifyCanvaActorToken(
 
   let uid = "";
   let email = "";
+  let customAttributes: string | null = null;
   try {
     const lookupRes = await fetchImpl(
       `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
@@ -371,7 +415,12 @@ export async function verifyCanvaActorToken(
       return { ok: false, status: 401, error: "Invalid or expired session token" };
     }
     const lookupJson = (await lookupRes.json().catch(() => null)) as {
-      users?: Array<{ localId?: string; email?: string; disabled?: boolean }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        customAttributes?: string;
+        disabled?: boolean;
+      }>;
     } | null;
     const user = lookupJson?.users?.[0];
     if (!user?.localId || user.disabled) {
@@ -379,17 +428,17 @@ export async function verifyCanvaActorToken(
     }
     uid = String(user.localId);
     email = String(user.email || "").trim().toLowerCase();
+    customAttributes = typeof user.customAttributes === "string" ? user.customAttributes : null;
   } catch {
     return { ok: false, status: 401, error: "Unable to verify session token" };
   }
 
   try {
+    const isAdminOrAm = isVerifiedAdminOrAm(email, customAttributes, env);
     const workerRec = await firestoreGetDocument(`workers/${encodeURIComponent(uid)}`, token, deps);
     const workerStatus = String(workerRec?.data?.status || "").toLowerCase();
-    const workerRole = typeof workerRec?.data?.role === "string" ? workerRec.data.role : null;
-    const isAdminOrAm = isWorkerAdminOrAccountManager({ email, role: workerRole });
 
-    if (workerStatus === "rejected") {
+    if (workerStatus === "rejected" && !isAdminOrAm) {
       return { ok: false, status: 403, error: "Account is rejected" };
     }
     if (workerStatus === "approved" || isAdminOrAm) {
@@ -1151,7 +1200,7 @@ export async function handleCanvaCallbackGet(
     );
   }
 
-  if (!code || !returnedState || returnedState !== statePayload.state) {
+  if (!code || !returnedState || !timingSafeEqualStr(returnedState, statePayload.state)) {
     const target = buildRedirectTarget(req.url, safeReturnTo, {
       canva_error: "invalid_state",
     });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   evaluateClockIn,
   evaluateEarlyLeave,
@@ -115,11 +115,20 @@ export default function SmartClockOutModal({
 
   const needsAction = ev.isEarly || hasUnresolvedLate;
 
+  const onChooseRef = useRef(onChoose);
+  const evRef = useRef(ev);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onChoose("stay", ev);
+    onChooseRef.current = onChoose;
+    evRef.current = ev;
+  }, [onChoose, ev]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onChooseRef.current("stay", evRef.current);
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   return (
     <div

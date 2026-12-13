@@ -2,12 +2,12 @@ import {
   collection,
   doc,
   getDoc,
-  getDocs,
   onSnapshot,
   query,
   where,
   type Firestore,
 } from "firebase/firestore";
+import { getFirebase } from "@/lib/firebase";
 import { POLICY_2026_SETTINGS_DEFAULTS, type Policy2026SettingsFields } from "./hrPolicy2026";
 import { cairoAtYmdMinutes, cairoEndOfDayMs, cairoMinutesOfDay, cairoYmd, getCairoParts } from "./cairoTime";
 
@@ -78,8 +78,15 @@ export const DEFAULT_HR_SETTINGS: HrSettings = {
   ...POLICY_2026_SETTINGS_DEFAULTS,
 };
 
-const TRUSTED_OFFICE_PC_STORAGE_KEY = "mft_trusted_office_pc_v1";
+const TRUSTED_OFFICE_PC_STORAGE_KEY = "mft_trusted_office_pc_v2";
+const LEGACY_TRUSTED_OFFICE_PC_STORAGE_KEY = "mft_trusted_office_pc_v1";
 const inMemoryVerifiedPins = new Map<string, number>();
+
+async function getWorkerOfficeGateAuthHeader(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  const token = await getFirebase()?.auth.currentUser?.getIdToken().catch(() => null);
+  return token ? `Bearer ${token}` : null;
+}
 
 export interface ClientConnectionInfo {
   /** True if browser explicitly reports cellular / mobile data (4G/5G/3G) instead of Wi-Fi/Ethernet. */
@@ -231,22 +238,28 @@ export function consumeOfficePinVerification(uid: string, dateYmd: string = getL
 }
 
 /**
- * Checks if this browser is authorized as a permanent Trusted Office PC.
+ * Checks if this browser holds a signed Trusted Office PC token (fast UI check;
+ * actual clock-in re-validates the HMAC token server-side via `verifyTrustedOfficePcServer`).
  * Never trusts mobile devices or cellular data connections.
  */
-export function isTrustedOfficePc(settings?: Partial<HrSettings>): { trusted: boolean; label?: string } {
+export function isTrustedOfficePc(_settings?: Partial<HrSettings>): { trusted: boolean; label?: string } {
+  void _settings;
   if (typeof window === "undefined") return { trusted: false };
   const conn = detectConnectionInfo();
   if (conn.isCellular || conn.isMobileDevice) {
     return { trusted: false };
   }
   try {
+    // Scrub legacy plaintext secret storage if present
+    localStorage.removeItem(LEGACY_TRUSTED_OFFICE_PC_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+  try {
     const raw = localStorage.getItem(TRUSTED_OFFICE_PC_STORAGE_KEY);
     if (!raw) return { trusted: false };
-    const parsed = JSON.parse(raw) as { secret?: string; label?: string };
-    const expected = normalizeDigits(settings?.officeDeviceAuthSecret || "MFT-OFFICE-2026").toUpperCase();
-    const actual = normalizeDigits(parsed?.secret || "").toUpperCase();
-    if (actual && actual === expected) {
+    const parsed = JSON.parse(raw) as { token?: string; label?: string };
+    if (typeof parsed?.token === "string" && parsed.token.includes(".")) {
       return { trusted: true, label: parsed.label || "جهاز كمبيوتر الشركة" };
     }
   } catch {
@@ -256,30 +269,157 @@ export function isTrustedOfficePc(settings?: Partial<HrSettings>): { trusted: bo
 }
 
 /**
- * Authorizes the current browser as a Trusted Office PC using the Admin's setup code.
+ * Verifies the stored signed Trusted Office PC token against the server (ensuring rotated
+ * admin setup codes immediately revoke older browser authorizations).
+ */
+export async function verifyTrustedOfficePcServer(): Promise<{ trusted: boolean; label?: string }> {
+  if (typeof window === "undefined") return { trusted: false };
+  const conn = detectConnectionInfo();
+  if (conn.isCellular || conn.isMobileDevice) return { trusted: false };
+  let token = "";
+  let label = "جهاز كمبيوتر الشركة";
+  try {
+    const raw = localStorage.getItem(TRUSTED_OFFICE_PC_STORAGE_KEY);
+    if (!raw) return { trusted: false };
+    const parsed = JSON.parse(raw) as { token?: string; label?: string };
+    token = String(parsed?.token || "").trim();
+    if (parsed?.label) label = parsed.label;
+  } catch {
+    return { trusted: false };
+  }
+  if (!token) return { trusted: false };
+
+  const authHeader = await getWorkerOfficeGateAuthHeader();
+  if (!authHeader) return { trusted: false };
+  try {
+    const res = await fetch("/api/attendance/verify-office-gate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authHeader },
+      body: JSON.stringify({ action: "verify_trusted_pc", trustedToken: token }),
+    });
+    if (!res.ok) return { trusted: false };
+    const data = (await res.json()) as { ok?: boolean; label?: string | null };
+    if (!data.ok) {
+      try {
+        localStorage.removeItem(TRUSTED_OFFICE_PC_STORAGE_KEY);
+      } catch {
+        /* ignore */
+      }
+      return { trusted: false };
+    }
+    return { trusted: true, label: data.label || label };
+  } catch {
+    return { trusted: false };
+  }
+}
+
+/**
+ * Verifies the worker-entered Office PIN server-side (rate-limited, timing-safe, no secrets in client).
+ */
+export async function verifyOfficePinServer(pin: string): Promise<{ ok: boolean; error?: string }> {
+  const authHeader = await getWorkerOfficeGateAuthHeader();
+  if (!authHeader) return { ok: false, error: "يرجى تسجيل الدخول أولاً." };
+  try {
+    const res = await fetch("/api/attendance/verify-office-gate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authHeader },
+      body: JSON.stringify({ action: "verify_pin", pin }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    return { ok: Boolean(res.ok && data.ok), error: data.error };
+  } catch {
+    return { ok: false, error: "تعذر الاتصال بالخادم للتحقق من الكود." };
+  }
+}
+
+/**
+ * Verifies whether the server-observed client IP matches an active configured Office Wi-Fi network.
+ */
+export async function checkOfficeWifiServer(): Promise<{
+  ok: boolean;
+  ip: string | null;
+  matchedNetworkName: string | null;
+}> {
+  const authHeader = await getWorkerOfficeGateAuthHeader();
+  if (!authHeader) return { ok: false, ip: null, matchedNetworkName: null };
+  try {
+    const res = await fetch("/api/attendance/verify-office-gate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authHeader },
+      body: JSON.stringify({ action: "check_wifi" }),
+    });
+    if (!res.ok) return { ok: false, ip: null, matchedNetworkName: null };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      ip?: string | null;
+      matchedNetworkName?: string | null;
+    };
+    return {
+      ok: Boolean(data.ok),
+      ip: data.ip ?? null,
+      matchedNetworkName: data.matchedNetworkName ?? null,
+    };
+  } catch {
+    return { ok: false, ip: null, matchedNetworkName: null };
+  }
+}
+
+/**
+ * Authorizes the current browser as a Trusted Office PC via the server (stores only an HMAC token,
+ * never the raw admin setup secret).
+ */
+export async function authorizeTrustedOfficePcServer(
+  inputCode: string,
+  deviceLabel: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (typeof window === "undefined") return { ok: false, error: "Unsupported environment" };
+  const authHeader = await getWorkerOfficeGateAuthHeader();
+  if (!authHeader) return { ok: false, error: "يرجى تسجيل الدخول أولاً." };
+  try {
+    const res = await fetch("/api/attendance/verify-office-gate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: authHeader },
+      body: JSON.stringify({
+        action: "authorize_pc",
+        setupCode: inputCode,
+        deviceLabel: deviceLabel.trim() || "جهاز كمبيوتر الشركة",
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      trustedToken?: string;
+      label?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok || !data.trustedToken) {
+      return { ok: false, error: data.error || "كود اعتماد الجهاز غير صحيح." };
+    }
+    localStorage.setItem(
+      TRUSTED_OFFICE_PC_STORAGE_KEY,
+      JSON.stringify({
+        token: data.trustedToken,
+        label: data.label || deviceLabel.trim() || "جهاز كمبيوتر الشركة",
+        authorizedAt: new Date().toISOString(),
+      }),
+    );
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "تعذر اعتماد الجهاز عبر الخادم." };
+  }
+}
+
+/**
+ * Legacy helper retained only for backwards signature compatibility (does not persist raw secrets).
  */
 export function authorizeTrustedOfficePc(
   inputCode: string,
   deviceLabel: string,
   settings?: Partial<HrSettings>,
 ): boolean {
-  if (typeof window === "undefined") return false;
-  const expected = normalizeDigits(settings?.officeDeviceAuthSecret || "MFT-OFFICE-2026").toUpperCase();
-  const actual = normalizeDigits(inputCode || "").toUpperCase();
-  if (!actual || actual !== expected) return false;
-  try {
-    localStorage.setItem(
-      TRUSTED_OFFICE_PC_STORAGE_KEY,
-      JSON.stringify({
-        secret: settings?.officeDeviceAuthSecret || "MFT-OFFICE-2026",
-        label: deviceLabel.trim() || "جهاز كمبيوتر الشركة",
-        authorizedAt: new Date().toISOString(),
-      }),
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  void inputCode;
+  void deviceLabel;
+  void settings;
+  return false;
 }
 
 /**
@@ -415,11 +555,6 @@ function getIpv6NetworkPrefix64(ip: string): string | null {
   return parts.slice(0, 4).join(":");
 }
 
-function getIpv4Subnet24Prefix(ip: string): string | null {
-  const m = ip.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/);
-  return m && m[1] ? `${m[1]}.` : null;
-}
-
 function doesIpv4MatchWildcard(clientIp: string, pattern: string): boolean {
   if (!clientIp.includes(".") || !pattern.includes(".")) return false;
   const ipOctets = clientIp.split(".");
@@ -481,13 +616,6 @@ export function matchOfficeNetworkIp(
           const patPfx = getIpv6NetworkPrefix64(pat);
           const ipPfx = getIpv6NetworkPrefix64(ip);
           if (patPfx && ipPfx && patPfx === ipPfx) return net;
-        }
-
-        // 5. If both are IPv4 on the same ISP /24 router pool and device is on Wi-Fi/Ethernet (not cellular)
-        if (!isCellular && !pat.includes("*") && pat.includes(".") && ip.includes(".")) {
-          const patSub = getIpv4Subnet24Prefix(pat);
-          const ipSub = getIpv4Subnet24Prefix(ip);
-          if (patSub && ipSub && patSub === ipSub) return net;
         }
       }
     }
@@ -735,15 +863,27 @@ export function getPayrollCycleRange(
   };
 }
 
-const HR_MIRROR_TASK_ID = "__hr_system_config__";
-const HR_WORKER_CACHE_KEY = "mft_worker_hr_settings_cache_v1";
+const HR_WORKER_CACHE_KEY = "mft_worker_hr_settings_cache_v2";
+
+function stripOfficeGateSecrets(s: Partial<HrSettings>): Partial<HrSettings> {
+  const {
+    officePinFixedCode: _pin,
+    officePinSalt: _salt,
+    officeDeviceAuthSecret: _devSecret,
+    ...rest
+  } = s;
+  void _pin;
+  void _salt;
+  void _devSecret;
+  return rest;
+}
 
 function readWorkerCachedHrSettings(): Partial<HrSettings> {
   if (typeof window === "undefined") return {};
   try {
     const raw = localStorage.getItem(HR_WORKER_CACHE_KEY);
     if (!raw) return {};
-    return JSON.parse(raw) as Partial<HrSettings>;
+    return stripOfficeGateSecrets(JSON.parse(raw) as Partial<HrSettings>);
   } catch {
     return {};
   }
@@ -752,44 +892,41 @@ function readWorkerCachedHrSettings(): Partial<HrSettings> {
 function writeWorkerCachedHrSettings(s: HrSettings): void {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(HR_WORKER_CACHE_KEY, JSON.stringify(s));
+    localStorage.setItem(HR_WORKER_CACHE_KEY, JSON.stringify(stripOfficeGateSecrets(s)));
   } catch {
     /* ignore */
   }
 }
 
 function mergeHrSettingsSources(
-  primaryData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null,
-  mirrorData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null,
+  primaryData: Partial<HrSettings> | null,
   fallback?: Partial<HrSettings>,
 ): HrSettings {
   const cached = readWorkerCachedHrSettings();
-  const pTs = Number(primaryData?._mirrorUpdatedAtMs || 0);
-  const mTs = Number(mirrorData?._mirrorUpdatedAtMs || 0);
-  const ordered =
-    mTs >= pTs
-      ? [DEFAULT_HR_SETTINGS, cached, fallback || {}, primaryData || {}, mirrorData || {}]
-      : [DEFAULT_HR_SETTINGS, cached, fallback || {}, mirrorData || {}, primaryData || {}];
+  const safePrimary = primaryData ? stripOfficeGateSecrets(primaryData) : null;
+  const safeFallback = fallback ? stripOfficeGateSecrets(fallback) : {};
+  const merged = Object.assign(
+    {},
+    stripOfficeGateSecrets(DEFAULT_HR_SETTINGS),
+    cached,
+    safeFallback,
+    safePrimary || {},
+  ) as HrSettings;
 
-  const merged = Object.assign({}, ...ordered) as HrSettings;
-  const netCandidates = [
-    mTs >= pTs ? mirrorData?.officeNetworks : primaryData?.officeNetworks,
-    mTs >= pTs ? primaryData?.officeNetworks : mirrorData?.officeNetworks,
-    fallback?.officeNetworks,
-    cached.officeNetworks,
-  ];
-  for (const nets of netCandidates) {
-    if (Array.isArray(nets) && nets.length > 0) {
-      merged.officeNetworks = nets;
-      break;
-    }
+  // Respect explicit empty arrays returned by Firestore settings/hr
+  if (safePrimary && Array.isArray(safePrimary.officeNetworks)) {
+    merged.officeNetworks = safePrimary.officeNetworks;
   }
+  if (safePrimary && Array.isArray(safePrimary.workLocations)) {
+    merged.workLocations = safePrimary.workLocations;
+  }
+
   writeWorkerCachedHrSettings(merged);
   return merged;
 }
 
 /**
- * Fetches the latest HR settings from both `settings/hr` and the universal mirror `tasks/__hr_system_config__/messages`.
+ * Fetches the latest HR settings strictly from the authoritative `settings/hr` document.
  */
 export async function fetchLatestHrSettings(
   db: Firestore,
@@ -798,93 +935,32 @@ export async function fetchLatestHrSettings(
   const withTimeout = <T>(p: Promise<T>, ms = 3500): Promise<T | null> =>
     Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]).catch(() => null);
 
-  const [primarySnap, mirrorSnap] = await Promise.all([
-    withTimeout(getDoc(doc(db, "settings", "hr")), 3500),
-    withTimeout(getDocs(collection(db, "tasks", HR_MIRROR_TASK_ID, "messages")), 3500),
-  ]);
+  const primarySnap = await withTimeout(getDoc(doc(db, "settings", "hr")), 3500);
+  const primaryData =
+    primarySnap && primarySnap.exists() ? (primarySnap.data() as Partial<HrSettings>) : null;
 
-  let primaryData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null = null;
-  if (primarySnap && primarySnap.exists()) {
-    primaryData = primarySnap.data() as Partial<HrSettings> & { _mirrorUpdatedAtMs?: number };
-  }
-
-  let mirrorData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null = null;
-  if (mirrorSnap && !mirrorSnap.empty) {
-    let maxTs = -1;
-    mirrorSnap.forEach((d) => {
-      const data = d.data() as Partial<HrSettings> & { _mirrorUpdatedAtMs?: number };
-      const ts = Number(data._mirrorUpdatedAtMs || 0);
-      if (ts >= maxTs) {
-        maxTs = ts;
-        mirrorData = data;
-      }
-    });
-  }
-
-  return mergeHrSettingsSources(primaryData, mirrorData, fallback);
+  return mergeHrSettingsSources(primaryData, fallback);
 }
 
 /**
- * Real-time subscription to HR settings from Firestore (`settings/hr` + universal mirror).
+ * Real-time subscription to HR settings strictly from `settings/hr`.
  */
 export function subscribeHrSettings(
   db: Firestore,
   callback: (settings: HrSettings, fromServer?: boolean) => void,
 ): () => void {
-  let primaryData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null = null;
-  let mirrorData: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null = null;
-  let hasServerResponse = false;
-
-  const emit = () => {
-    const merged = mergeHrSettingsSources(primaryData, mirrorData);
-    callback(merged, hasServerResponse);
-  };
-
   const ref = doc(db, "settings", "hr");
-  const unsubPrimary = onSnapshot(
+  return onSnapshot(
     ref,
     (snap) => {
-      hasServerResponse = true;
-      if (snap.exists()) {
-        primaryData = snap.data() as Partial<HrSettings> & { _mirrorUpdatedAtMs?: number };
-      }
-      emit();
+      const primaryData = snap.exists() ? (snap.data() as Partial<HrSettings>) : null;
+      callback(mergeHrSettingsSources(primaryData), true);
     },
     (err) => {
       console.warn("[hrShared] Error subscribing to hr settings:", err);
-      emit();
+      callback(mergeHrSettingsSources(null), false);
     },
   );
-
-  const mirrorCol = collection(db, "tasks", HR_MIRROR_TASK_ID, "messages");
-  const unsubMirror = onSnapshot(
-    mirrorCol,
-    (snap) => {
-      hasServerResponse = true;
-      let newest: (Partial<HrSettings> & { _mirrorUpdatedAtMs?: number }) | null = null;
-      let maxTs = -1;
-      snap.forEach((d) => {
-        const data = d.data() as Partial<HrSettings> & { _mirrorUpdatedAtMs?: number };
-        const ts = Number(data._mirrorUpdatedAtMs || 0);
-        if (ts >= maxTs) {
-          maxTs = ts;
-          newest = data;
-        }
-      });
-      if (newest) {
-        mirrorData = newest;
-      }
-      emit();
-    },
-    () => {
-      emit();
-    },
-  );
-
-  return () => {
-    unsubPrimary();
-    unsubMirror();
-  };
 }
 
 /**

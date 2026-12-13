@@ -5,14 +5,15 @@ import { type Firestore } from "firebase/firestore";
 import { compressImage, type CompressedImage } from "@/lib/worker/imageCompress";
 import { submitException, type ExceptionRow } from "@/lib/worker/exceptions";
 import {
-  authorizeTrustedOfficePc,
+  authorizeTrustedOfficePcServer,
+  checkOfficeWifiServer,
   detectConnectionInfo,
   fetchAllClientPublicIps,
   fetchLatestHrSettings,
   isTrustedOfficePc,
   markOfficePinVerifiedForToday,
   matchOfficeNetworkIp,
-  verifyOfficePinInput,
+  verifyOfficePinServer,
   type GeofenceCheckResult,
   type HrSettings,
 } from "@/lib/worker/hrShared";
@@ -137,20 +138,15 @@ export default function OutsideLocationMissionModal({
     const freshConn = detectConnectionInfo();
     setConnInfo(freshConn);
     setCheckingIp(true);
-    const [ips, freshSettings] = await Promise.all([
+    const [serverWifi, ips, freshSettings] = await Promise.all([
+      checkOfficeWifiServer(),
       fetchAllClientPublicIps(),
       fetchLatestHrSettings(db, effectiveSettings),
     ]);
-    if (ips.length > 0) setDetectedIps(ips);
+    const mergedIps = Array.from(new Set([...(serverWifi.ip ? [serverWifi.ip] : []), ...ips]));
+    if (mergedIps.length > 0) setDetectedIps(mergedIps);
     setLiveSettings(freshSettings);
     setCheckingIp(false);
-
-    const matched = matchOfficeNetworkIp(ips, freshSettings);
-    if (matched) {
-      toast.success(`🌐 تم التأكد من اتصالك بشبكة الشركة (${matched.name}) ✓ — جاري بدء الشيفت...`);
-      onRetryRef.current({ wifiJustVerified: true });
-      return;
-    }
 
     if (freshConn.isCellular) {
       toast.error("📵 أنت ما زلت متصلاً بباقة الموبايل (Mobile Data)!", {
@@ -158,10 +154,26 @@ export default function OutsideLocationMissionModal({
       });
       return;
     }
+
+    if (serverWifi.ok) {
+      toast.success(
+        `🌐 تم التأكد من اتصالك بشبكة الشركة (${serverWifi.matchedNetworkName || "Office Wi-Fi"}) ✓ — جاري بدء الشيفت...`,
+      );
+      onRetryRef.current({ wifiJustVerified: true });
+      return;
+    }
+
+    const matched = matchOfficeNetworkIp(mergedIps, freshSettings);
+    if (matched) {
+      toast.success(`🌐 تم التأكد من اتصالك بشبكة الشركة (${matched.name}) ✓ — جاري بدء الشيفت...`);
+      onRetryRef.current({ wifiJustVerified: true });
+      return;
+    }
+
     onRetryRef.current();
   };
 
-  const handleVerifyOfficePin = (e: React.FormEvent) => {
+  const handleVerifyOfficePin = async (e: React.FormEvent) => {
     e.preventDefault();
     const freshConn = detectConnectionInfo();
     setConnInfo(freshConn);
@@ -190,8 +202,14 @@ export default function OutsideLocationMissionModal({
       return;
     }
     const today = todayCairoYmd || cairoYmd();
-    if (!verifyOfficePinInput(trimmedInput, effectiveSettings, today)) {
-      toast.error("كود حضور المكتب غير صحيح — تأكد من الكود المكون من 4 أرقام الظاهر في لوحة الـ HR لليوم.");
+    setCheckingIp(true);
+    const pinRes = await verifyOfficePinServer(trimmedInput);
+    setCheckingIp(false);
+    if (!pinRes.ok) {
+      toast.error(
+        pinRes.error ||
+          "كود حضور المكتب غير صحيح — تأكد من الكود المكون من 4 أرقام الظاهر في لوحة الـ HR لليوم.",
+      );
       return;
     }
     markOfficePinVerifiedForToday(uid, today);
@@ -200,7 +218,7 @@ export default function OutsideLocationMissionModal({
     onRetryRef.current({ pinJustVerified: true });
   };
 
-  const handleAuthorizeOfficePc = (e: React.FormEvent) => {
+  const handleAuthorizeOfficePc = async (e: React.FormEvent) => {
     e.preventDefault();
     const freshConn = detectConnectionInfo();
     setConnInfo(freshConn);
@@ -212,9 +230,11 @@ export default function OutsideLocationMissionModal({
       toast.warning("يرجى إدخال كود اعتماد أجهزة الشركة الخاص بالأدمن.");
       return;
     }
-    const ok = authorizeTrustedOfficePc(pcSetupCode, pcLabel || "كمبيوتر مكتبي بالشركة", effectiveSettings);
-    if (!ok) {
-      toast.error("كود اعتماد الجهاز غير صحيح — يرجى مراجعة الأدمن.");
+    setCheckingIp(true);
+    const res = await authorizeTrustedOfficePcServer(pcSetupCode, pcLabel || "كمبيوتر مكتبي بالشركة");
+    setCheckingIp(false);
+    if (!res.ok) {
+      toast.error(res.error || "كود اعتماد الجهاز غير صحيح — يرجى مراجعة الأدمن.");
       return;
     }
     setPcSetupCode("");
@@ -266,7 +286,7 @@ export default function OutsideLocationMissionModal({
         lateMinutes: Math.round(missionHours * 60),
         missionHours,
         screenshotUrl: screenshot.dataUrl,
-        supportingEvidence: screenshot.dataUrl,
+        supportingEvidence: "[screenshot_attached]",
         workerLat: null,
         workerLng: null,
         nearestLocationName: null,

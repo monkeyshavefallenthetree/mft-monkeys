@@ -165,16 +165,12 @@ export default function ActiveCheckInModal({
               onChange={(e) => setSelectedTaskId(e.target.value)}
               className="w-full rounded-xl border-2 border-zinc-900 dark:border-zinc-700 bg-white dark:bg-zinc-800 p-2.5 text-xs text-zinc-900 dark:text-white font-semibold focus:border-red-600 focus:outline-none"
             >
-              {tasks.length > 0 ? (
-                tasks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.projectName ? `[${t.projectName}] ` : ""}{t.title} ({t.status})
-                  </option>
-                ))
-              ) : (
-                <option value="general">مهام التشغيل العامة والمتابعة (General Operations)</option>
-              )}
-              <option value="general">مهام التشغيل العامة والتواصل مع الفريق</option>
+              {tasks.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.projectName ? `[${t.projectName}] ` : ""}{t.title} ({t.status})
+                </option>
+              ))}
+              <option value="general">مهام التشغيل العامة والتواصل مع الفريق (General Operations)</option>
               <option value="break">استراحة قصيرة (Short Break)</option>
             </select>
           </div>

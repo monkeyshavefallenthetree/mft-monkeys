@@ -544,18 +544,30 @@ export default function WorkerAiAssistant({
   }, [open, uid, db]);
 
   const activeSessionMemory = useMemo<WorkerChatSessionMemory | null>(() => {
+    const resetAt = loadedSessionMemory?.memoryResetAt;
     const baseMemory: WorkerChatSessionMemory = {
       summary: loadedSessionMemory?.summary || "",
       facts: loadedSessionMemory?.facts ?? [],
       pinnedNotes: sessionPinnedNotes,
       activeTopics: loadedSessionMemory?.activeTopics ?? [],
+      ...(loadedSessionMemory?.memoryCleared ? { memoryCleared: true } : {}),
+      ...(resetAt ? { memoryResetAt: resetAt } : {}),
       updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
     };
-    const slice = messages.slice(memoryOffset);
+    const slice = messages
+      .slice(memoryOffset)
+      .filter((m) => !resetAt || !m.createdAt || m.createdAt > resetAt);
     if (slice.length === 0) {
+      if (loadedSessionMemory?.memoryCleared && sessionPinnedNotes.length === 0) {
+        return baseMemory;
+      }
       return sessionPinnedNotes.length > 0 || loadedSessionMemory ? baseMemory : null;
     }
-    return extractWorkerChatSessionMemory(slice, baseMemory);
+    const extracted = extractWorkerChatSessionMemory(slice, baseMemory);
+    return {
+      ...extracted,
+      ...(resetAt ? { memoryResetAt: resetAt } : {}),
+    };
   }, [loadedSessionMemory, sessionPinnedNotes, activeSessionCreatedAt, messages, memoryOffset]);
 
   // Persist last 25 turns per uid in localStorage + multi-session archive & dirty-checked cloud sync
@@ -570,6 +582,10 @@ export default function WorkerAiAssistant({
             facts: loadedSessionMemory?.facts ?? [],
             pinnedNotes: sessionPinnedNotes,
             activeTopics: loadedSessionMemory?.activeTopics ?? [],
+            ...(loadedSessionMemory?.memoryCleared ? { memoryCleared: true } : {}),
+            ...(loadedSessionMemory?.memoryResetAt
+              ? { memoryResetAt: loadedSessionMemory.memoryResetAt }
+              : {}),
             updatedAt: loadedSessionMemory?.updatedAt ?? activeSessionCreatedAt,
           }
         : null;
@@ -598,8 +614,13 @@ export default function WorkerAiAssistant({
     const nextArchive = upsertLocalWorkerSession(uid, sessionObj);
     setSavedSessions(nextArchive);
 
+    // Hash ALL messages' feedback/notes (not just lastM) so flagging any earlier turn syncs to Super Admin's audit view
+    const allFeedbackSig = messages
+      .map((m) => (m.feedback || m.feedbackNote ? `${m.id}:${m.feedback ?? ""}:${m.feedbackNote ?? ""}` : ""))
+      .filter(Boolean)
+      .join(";");
     const lastM = messages[messages.length - 1];
-    const nextSig = `${activeSessionId}|${messages.length}|${lastM?.id ?? ""}|${lastM?.feedback ?? ""}|${lastM?.feedbackNote ?? ""}|${buildWorkerMemorySignature(sessionObj.memory)}`;
+    const nextSig = `${activeSessionId}|${messages.length}|${lastM?.id ?? ""}|${allFeedbackSig}|${buildWorkerMemorySignature(sessionObj.memory)}`;
     if (nextSig === lastCloudSyncedSigRef.current) {
       return;
     }
@@ -1905,7 +1926,16 @@ export default function WorkerAiAssistant({
                         <button
                           type="button"
                           onClick={() => {
-                            setLoadedSessionMemory(null);
+                            const resetTs = Date.now();
+                            setLoadedSessionMemory({
+                              summary: "",
+                              facts: [],
+                              pinnedNotes: [],
+                              activeTopics: [],
+                              memoryCleared: true,
+                              memoryResetAt: resetTs,
+                              updatedAt: resetTs,
+                            });
                             setSessionPinnedNotes([]);
                             setMemoryOffset(messages.length);
                             toast.success("Memory cleared for this chat");

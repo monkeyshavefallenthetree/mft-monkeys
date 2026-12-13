@@ -262,7 +262,7 @@ export function createWorkerToolExecutor(params: {
         fetchImpl: deps.fetchImpl,
         limit: 300,
       }).catch(() => ({ configured: false, rows: null }));
-      if (sbRes.rows && sbRes.rows.length > 0) {
+      if (Array.isArray(sbRes.rows)) {
         cachedVaultItems = sbRes.rows.map((r) => mapSupabaseWorkerVaultRow(r, projNameById));
         return cachedVaultItems;
       }

@@ -68,35 +68,41 @@ export default function ProjectGroupChatModal({
     return [...set];
   }, [project, projectTasks, uid]);
 
+  const onNewAdminMessageRef = useRef(onNewAdminMessage);
   useEffect(() => {
-    if (!project) return;
+    onNewAdminMessageRef.current = onNewAdminMessage;
+  }, [onNewAdminMessage]);
+  const projectId = project?.id ?? null;
+
+  useEffect(() => {
+    if (!projectId) return;
     isFirstRender.current = true;
     prevCountRef.current = 0;
 
-    const unsub = subscribeProjectChat(db, project.id, (msgs) => {
+    const unsub = subscribeProjectChat(db, projectId, (msgs) => {
       setMessages(msgs);
 
       if (!isFirstRender.current && msgs.length > prevCountRef.current) {
         const latest = msgs[msgs.length - 1];
         if (latest && latest.senderUid !== uid) {
           playTerminalBeep();
-          onNewAdminMessage?.();
+          onNewAdminMessageRef.current?.();
         }
       }
       prevCountRef.current = msgs.length;
       isFirstRender.current = false;
     });
     return () => unsub();
-  }, [db, project, uid, onNewAdminMessage]);
+  }, [db, projectId, uid]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
   useEffect(() => {
-    if (!project) return;
-    markProjectChatNotificationsRead(db, uid, project.id).catch(() => {});
-  }, [db, uid, project, messages.length]);
+    if (!projectId) return;
+    markProjectChatNotificationsRead(db, uid, projectId).catch(() => {});
+  }, [db, uid, projectId, messages.length]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -125,6 +131,19 @@ export default function ProjectGroupChatModal({
     setBusy(true);
     try {
       const me = workers.find((w) => w.id === uid);
+      const projMeta = project as ProjectRow & {
+        accountManagerEmail?: string;
+        accountManagerEmails?: string[];
+      };
+      const ownerEmails: string[] = [];
+      if (typeof projMeta.accountManagerEmail === "string" && projMeta.accountManagerEmail.trim()) {
+        ownerEmails.push(projMeta.accountManagerEmail.trim().toLowerCase());
+      }
+      if (Array.isArray(projMeta.accountManagerEmails)) {
+        for (const em of projMeta.accountManagerEmails) {
+          if (typeof em === "string" && em.trim()) ownerEmails.push(em.trim().toLowerCase());
+        }
+      }
       await sendProjectMessage(db, {
         projectId: project.id,
         projectName,
@@ -133,6 +152,7 @@ export default function ProjectGroupChatModal({
         senderName: workerName || "Team Member",
         senderTitle: me?.role || me?.department || "Team Member",
         recipientWorkerIds: projectMemberIds,
+        ownerEmails,
       });
     } catch (err) {
       console.error(err);

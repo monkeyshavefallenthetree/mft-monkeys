@@ -35,7 +35,11 @@ interface BuiltPersonalReport {
 }
 
 function csvEscape(cell: string): string {
-  const s = String(cell ?? "");
+  let s = String(cell ?? "");
+  // Neutralize CSV formula injection (=, +, -, @, tab, CR) while keeping plain negative numbers
+  if (/^[=+\-@\t\r]/.test(s) && !/^-\d+(?:\.\d+)?$/.test(s.trim())) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }

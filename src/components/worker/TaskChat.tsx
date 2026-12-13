@@ -118,10 +118,15 @@ export default function TaskChat({ db, taskId, taskTitle, uid, workerName, assig
             return (
               <div key={m.id} className={`flex flex-col gap-1 ${isMe ? "items-end" : "items-start"}`}>
                 <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
-                  <span className="font-semibold">{isMe ? "You" : m.senderName || "Admin"}</span>
-                  {!isMe && (
+                  <span className="font-semibold">{isMe ? "You" : m.senderName || (m.senderRole === "admin" ? "Admin" : "Teammate")}</span>
+                  {!isMe && m.senderRole === "admin" && (
                     <span className="rounded bg-red-100 px-1 py-0.2 text-[9px] font-bold text-red-700 dark:bg-red-950/60 dark:text-red-400">
                       ADMIN
+                    </span>
+                  )}
+                  {!isMe && m.senderRole !== "admin" && (
+                    <span className="rounded bg-zinc-200 px-1 py-0.2 text-[9px] font-bold text-zinc-700 dark:bg-zinc-700 dark:text-zinc-200">
+                      TEAM
                     </span>
                   )}
                   <span>·</span>

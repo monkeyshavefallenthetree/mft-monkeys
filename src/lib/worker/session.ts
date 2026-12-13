@@ -812,7 +812,6 @@ export async function initWorkSession(
 
         const updatePayload: Record<string, unknown> = {
           workerName: fullName,
-          workerEmail: worker.email ?? data.workerEmail ?? "",
           ...(worker.department ? { department: worker.department } : {}),
           ...(worker.role ? { role: worker.role } : {}),
           presenceStatus: preservedPresence,

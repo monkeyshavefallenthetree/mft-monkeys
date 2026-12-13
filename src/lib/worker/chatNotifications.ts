@@ -1,6 +1,7 @@
 import {
   addDoc,
   collection,
+  limit,
   onSnapshot,
   query,
   where,
@@ -30,28 +31,50 @@ export function subscribeChatNotifications(
   uid: string,
   callback: (notifications: ChatNotification[]) => void,
 ): Unsubscribe {
-  const q = query(
+  let disposed = false;
+  let unsubFallback: Unsubscribe | null = null;
+  const qUnread = query(
     collection(db, "chatNotifications"),
     where("recipientUid", "==", uid),
+    where("isRead", "==", false),
+    limit(50),
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const notifs = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }) as ChatNotification)
-        .filter((n) => n.isRead === false)
-        .sort((a, b) => {
-          const ta = a.createdAt?.toDate().getTime() ?? 0;
-          const tb = b.createdAt?.toDate().getTime() ?? 0;
-          return tb - ta;
-        });
-      callback(notifs);
-    },
-    (err) => {
-      console.error("[ChatNotifications] listener error:", err.message, err);
-      callback([]);
-    },
+  const qFallback = query(
+    collection(db, "chatNotifications"),
+    where("recipientUid", "==", uid),
+    limit(100),
   );
+
+  const attach = (targetQ: ReturnType<typeof query>, allowFallback: boolean): Unsubscribe =>
+    onSnapshot(
+      targetQ,
+      (snap) => {
+        const notifs = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as ChatNotification)
+          .filter((n) => n.isRead === false)
+          .sort((a, b) => {
+            const ta = a.createdAt?.toDate().getTime() ?? 0;
+            const tb = b.createdAt?.toDate().getTime() ?? 0;
+            return tb - ta;
+          });
+        callback(notifs);
+      },
+      (err) => {
+        if (allowFallback && !disposed && err?.code === "failed-precondition") {
+          unsubFallback = attach(qFallback, false);
+          return;
+        }
+        console.error("[ChatNotifications] listener error:", err.message, err);
+        callback([]);
+      },
+    );
+
+  const unsubPrimary = attach(qUnread, true);
+  return () => {
+    disposed = true;
+    unsubPrimary();
+    unsubFallback?.();
+  };
 }
 
 export async function sendChatNotification(

@@ -1,7 +1,13 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { decodeHtmlEntities, isRichHtml, normalizeRichHtml, stripRichHtml } from "./LinkifiedText";
+import {
+  decodeHtmlEntities,
+  isRichHtml,
+  normalizeRichHtml,
+  sanitizeRichHtmlForEditor,
+  stripRichHtml,
+} from "./LinkifiedText";
 
 interface RichDescriptionEditorProps {
   value: string;
@@ -33,7 +39,7 @@ const HIGHLIGHT_COLORS = [
 function plainTextToHtml(raw: string): string {
   if (!raw) return "";
   const cleaned = normalizeRichHtml(raw);
-  if (isRichHtml(cleaned)) return cleaned;
+  if (isRichHtml(cleaned)) return sanitizeRichHtmlForEditor(cleaned);
   return decodeHtmlEntities(cleaned)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -71,7 +77,7 @@ export default function RichDescriptionEditor({
   const emitChange = () => {
     const el = editorRef.current;
     if (!el) return;
-    const html = normalizeRichHtml(el.innerHTML).replace(/&nbsp;/gi, " ");
+    const html = sanitizeRichHtmlForEditor(el.innerHTML).replace(/&nbsp;/gi, " ");
     const stripped = stripRichHtml(html);
     const nextVal = stripped ? html : "";
     lastEmittedRef.current = nextVal;

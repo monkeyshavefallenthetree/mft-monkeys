@@ -8,14 +8,13 @@
  *              → worker uploads invoice → "review" → admin approves → "approved"
  */
 import {
-  addDoc,
   collection,
   doc,
   onSnapshot,
   query,
   serverTimestamp,
-  updateDoc,
   where,
+  writeBatch,
   type Firestore,
 } from "firebase/firestore";
 import type { CompressedImage } from "./imageCompress";
@@ -49,17 +48,19 @@ export type WorkerReimbursement = {
 
 type WorkerInfo = { uid: string; name: string; email?: string };
 
-async function saveAttachments(
+function stageAttachmentsInBatch(
   db: Firestore,
+  batch: ReturnType<typeof writeBatch>,
   workerId: string,
   reimbursementId: string,
   items: { kind: AttachmentKind; image: CompressedImage }[],
-): Promise<{ ids: string[]; kinds: string[]; hashes: string[] }> {
+): { ids: string[]; kinds: string[]; hashes: string[] } {
   const ids: string[] = [];
   const kinds: string[] = [];
   const hashes: string[] = [];
   for (const it of items) {
-    const ref = await addDoc(collection(db, "reimbursementAttachments"), {
+    const attRef = doc(collection(db, "reimbursementAttachments"));
+    batch.set(attRef, {
       reimbursementId,
       workerId,
       kind: it.kind,
@@ -71,7 +72,7 @@ async function saveAttachments(
       fileName: it.image.fileName,
       createdAt: serverTimestamp(),
     });
-    ids.push(ref.id);
+    ids.push(attRef.id);
     kinds.push(it.kind);
     hashes.push(it.image.sha256);
   }
@@ -92,7 +93,12 @@ export async function createReimbursement(
   },
   attachments: { kind: AttachmentKind; image: CompressedImage }[],
 ): Promise<string> {
-  const ref = await addDoc(collection(db, "reimbursements"), {
+  // Atomic batch write: pre-generate reimbursement doc ID + all attachments in one commit
+  const ref = doc(collection(db, "reimbursements"));
+  const batch = writeBatch(db);
+  const saved = stageAttachmentsInBatch(db, batch, worker.uid, ref.id, attachments);
+
+  batch.set(ref, {
     workerId: worker.uid,
     workerName: worker.name,
     workerEmail: worker.email ?? "",
@@ -106,16 +112,13 @@ export async function createReimbursement(
     quoteLink: data.quoteLink?.trim() || null,
     approvedAmount: null,
     invoiceAmount: null,
-    attachmentIds: [],
-    attachmentKinds: [],
-    imageHashes: [],
+    attachmentIds: saved.ids,
+    attachmentKinds: saved.kinds,
+    imageHashes: saved.hashes,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-  if (attachments.length) {
-    const saved = await saveAttachments(db, worker.uid, ref.id, attachments);
-    await updateDoc(ref, { attachmentIds: saved.ids, attachmentKinds: saved.kinds, imageHashes: saved.hashes, updatedAt: serverTimestamp() });
-  }
+  await batch.commit();
 
   import("./adminNotifications")
     .then(({ notifyAdmins }) =>
@@ -135,15 +138,16 @@ export async function createReimbursement(
   return ref.id;
 }
 
-/** Purchase stage 2: upload the proforma / final invoice after pre-approval. */
+/** Purchase stage 2: upload the proforma / final invoice after pre-approval atomically. */
 export async function submitPurchaseInvoice(
   db: Firestore,
   r: WorkerReimbursement,
   invoiceAmount: number,
   attachments: { kind: AttachmentKind; image: CompressedImage }[],
 ): Promise<void> {
-  const saved = await saveAttachments(db, r.workerId, r.id, attachments);
-  await updateDoc(doc(db, "reimbursements", r.id), {
+  const batch = writeBatch(db);
+  const saved = stageAttachmentsInBatch(db, batch, r.workerId, r.id, attachments);
+  batch.update(doc(db, "reimbursements", r.id), {
     stage: "review",
     invoiceAmount,
     attachmentIds: [...(r.attachmentIds ?? []), ...saved.ids],
@@ -152,6 +156,7 @@ export async function submitPurchaseInvoice(
     invoiceSubmittedAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+  await batch.commit();
 
   import("./adminNotifications")
     .then(({ notifyAdmins }) =>

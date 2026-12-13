@@ -1,4 +1,15 @@
-import { arrayUnion, collection, doc, getDocs, onSnapshot, updateDoc, writeBatch } from "firebase/firestore";
+import {
+  arrayUnion,
+  collection,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  updateDoc,
+  where,
+  writeBatch,
+} from "firebase/firestore";
 import type { Firestore, Timestamp } from "firebase/firestore";
 
 export type AlertRow = {
@@ -61,39 +72,80 @@ function sortAlerts(list: AlertRow[]): AlertRow[] {
   });
 }
 
-export async function loadAlertsForWorker(db: Firestore, uid: string): Promise<AlertRow[]> {
-  const snap = await getDocs(collection(db, "alerts"));
-  const rows: AlertRow[] = [];
-  snap.docs.forEach((d) => {
-    const data = d.data() as Record<string, unknown>;
-    if (isAlertForWorker(data, uid)) {
-      rows.push(mapDocToAlertRow(d.id, data, uid));
-    }
-  });
-  return sortAlerts(rows);
+function buildWorkerAlertQueries(db: Firestore, uid: string) {
+  const col = collection(db, "alerts");
+  return [
+    query(col, where("recipients", "array-contains-any", [uid, "all"]), limit(40)),
+    query(col, where("recipient", "==", "all"), limit(30)),
+    query(col, where("workerId", "==", uid), limit(30)),
+  ];
 }
 
-/** Live alerts feed so HR notices & broadcast messages appear to everyone without a page reload. */
+export async function loadAlertsForWorker(db: Firestore, uid: string): Promise<AlertRow[]> {
+  if (!uid) return [];
+  const queries = buildWorkerAlertQueries(db, uid);
+  const snaps = await Promise.allSettled(queries.map((q) => getDocs(q)));
+  const merged = new Map<string, AlertRow>();
+  for (const res of snaps) {
+    if (res.status !== "fulfilled") continue;
+    res.value.docs.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      if (isAlertForWorker(data, uid)) {
+        merged.set(d.id, mapDocToAlertRow(d.id, data, uid));
+      }
+    });
+  }
+  return sortAlerts(Array.from(merged.values()));
+}
+
+/**
+ * Live recipient-scoped alerts feed (only reads this worker's own + broadcast alerts;
+ * never scans peer workers' private alerts and matches strict Firestore `allow list` rules).
+ */
 export function subscribeAlertsForWorker(
   db: Firestore,
   uid: string,
   onData: (rows: AlertRow[]) => void,
   onError?: (e: Error) => void,
 ): () => void {
-  return onSnapshot(
-    collection(db, "alerts"),
-    (snap) => {
-      const rows: AlertRow[] = [];
-      snap.docs.forEach((d) => {
-        const data = d.data() as Record<string, unknown>;
-        if (isAlertForWorker(data, uid)) {
-          rows.push(mapDocToAlertRow(d.id, data, uid));
-        }
-      });
-      onData(sortAlerts(rows));
-    },
-    (e) => onError?.(e),
+  if (!uid) {
+    onData([]);
+    return () => {};
+  }
+  const queries = buildWorkerAlertQueries(db, uid);
+  const buckets: Array<Map<string, AlertRow>> = queries.map(() => new Map());
+
+  const emitMerged = () => {
+    const combined = new Map<string, AlertRow>();
+    for (const bucket of buckets) {
+      for (const [id, row] of bucket.entries()) {
+        combined.set(id, row);
+      }
+    }
+    onData(sortAlerts(Array.from(combined.values())));
+  };
+
+  const unsubs = queries.map((q, idx) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        const next = new Map<string, AlertRow>();
+        snap.docs.forEach((d) => {
+          const data = d.data() as Record<string, unknown>;
+          if (isAlertForWorker(data, uid)) {
+            next.set(d.id, mapDocToAlertRow(d.id, data, uid));
+          }
+        });
+        buckets[idx] = next;
+        emitMerged();
+      },
+      (e) => onError?.(e),
+    ),
   );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
 }
 
 export async function markAlertRead(db: Firestore, alertId: string, uid: string): Promise<void> {

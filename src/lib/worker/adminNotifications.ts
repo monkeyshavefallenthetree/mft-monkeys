@@ -16,6 +16,8 @@ export type AdminNotificationCategory = "chat" | "project" | "task" | "tasks" | 
 
 export interface NotifyAdminsInput {
   targetRoles: AdminTargetRole[];
+  /** Optional lowercase admin emails — scopes `ops_admin` notifications strictly to owning Account Manager(s). */
+  targetEmails?: string[];
   category: AdminNotificationCategory;
   eventType: string;
   title: string;
@@ -69,9 +71,13 @@ function isPermissionDeniedError(err: unknown): boolean {
  */
 export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Promise<void> {
   const roles = normalizeAdminRoles(input.targetRoles);
+  const cleanTargetEmails = Array.from(
+    new Set((input.targetEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)),
+  );
 
   const payload = {
     targetRoles: roles,
+    ...(cleanTargetEmails.length > 0 ? { targetEmails: cleanTargetEmails } : {}),
     category: input.category,
     eventType: input.eventType,
     title: input.title,
@@ -154,6 +160,7 @@ export async function notifyAdmins(db: Firestore, input: NotifyAdminsInput): Pro
   try {
     await sendWebPushToAdmins(db, {
       roles,
+      ...(cleanTargetEmails.length > 0 ? { targetEmails: cleanTargetEmails } : {}),
       title: input.title,
       body: input.body,
       url: input.href,

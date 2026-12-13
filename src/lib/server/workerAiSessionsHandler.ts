@@ -357,9 +357,10 @@ export async function handleWorkerAiSessionsPost(params: {
     );
 
     if (error) {
+      console.error("[workerAiSessionsHandler] Supabase upsert error:", error.message);
       return {
         status: 200,
-        body: { ok: true, configured: true, source: "fallback", error: error.message, id },
+        body: { ok: true, configured: true, source: "fallback", error: "Session sync temporarily unavailable.", id },
       };
     }
 
@@ -368,13 +369,14 @@ export async function handleWorkerAiSessionsPost(params: {
       body: { ok: true, configured: true, source: "supabase", id },
     };
   } catch (err) {
+    console.error("[workerAiSessionsHandler] Unexpected upsert error:", err);
     return {
       status: 200,
       body: {
         ok: true,
         configured: true,
         source: "fallback",
-        error: err instanceof Error ? err.message : "Failed saving session.",
+        error: "Session sync temporarily unavailable.",
         id,
       },
     };
@@ -437,9 +439,10 @@ export async function handleWorkerAiSessionsDelete(params: {
       .eq("app", "worker");
 
     if (error) {
+      console.error("[workerAiSessionsHandler] Supabase delete error:", error.message);
       return {
         status: 200,
-        body: { ok: true, configured: true, source: "fallback", error: error.message, id },
+        body: { ok: true, configured: true, source: "fallback", error: "Session delete temporarily unavailable.", id },
       };
     }
 
@@ -448,13 +451,14 @@ export async function handleWorkerAiSessionsDelete(params: {
       body: { ok: true, configured: true, source: "supabase", id },
     };
   } catch (err) {
+    console.error("[workerAiSessionsHandler] Unexpected delete error:", err);
     return {
       status: 200,
       body: {
         ok: true,
         configured: true,
         source: "fallback",
-        error: err instanceof Error ? err.message : "Delete failed.",
+        error: "Session delete temporarily unavailable.",
         id,
       },
     };

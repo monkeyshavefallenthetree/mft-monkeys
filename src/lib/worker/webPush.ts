@@ -11,6 +11,17 @@ import {
   where,
   type Firestore,
 } from "firebase/firestore";
+import { getFirebase } from "@/lib/firebase";
+
+async function getWorkerPushAuthHeaders(): Promise<Record<string, string> | null> {
+  if (typeof window === "undefined") return null;
+  const token = await getFirebase()?.auth.currentUser?.getIdToken().catch(() => null);
+  if (!token) return null;
+  return {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+  };
+}
 
 export const DEFAULT_VAPID_PUBLIC_KEY =
   process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
@@ -156,10 +167,14 @@ export async function registerWorkerServiceWorker(): Promise<ServiceWorkerRegist
   }
 }
 
+const LOCAL_SUB_SIG_KEY = "mft.webPush.subSig.v1";
+const WORKER_PUSH_SIG_TTL_MS = 24 * 60 * 60 * 1000;
+
 async function saveSubscriptionToWorkerDoc(
   db: Firestore,
   uid: string,
   subJson: PushSubscriptionJSON,
+  opts?: { force?: boolean },
 ): Promise<StoredPushSubscription | null> {
   if (!subJson.endpoint || !subJson.keys?.p256dh || !subJson.keys?.auth) return null;
 
@@ -181,12 +196,47 @@ async function saveSubscriptionToWorkerDoc(
     /* ignore */
   }
 
+  const sig = `${uid}|${entry.endpoint}|${entry.keys.p256dh}|${entry.keys.auth}`;
+  if (!opts?.force) {
+    try {
+      const rawSig = localStorage.getItem(LOCAL_SUB_SIG_KEY);
+      if (rawSig) {
+        const parsed = JSON.parse(rawSig) as { sig?: string; syncedAt?: number };
+        if (
+          parsed.sig === sig &&
+          typeof parsed.syncedAt === "number" &&
+          Date.now() - parsed.syncedAt < WORKER_PUSH_SIG_TTL_MS
+        ) {
+          return entry;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   try {
     const ref = doc(db, "workers", uid);
     const snap = await getDoc(ref);
     const rawData = snap.exists() ? (snap.data() as Record<string, unknown>) : undefined;
     const existing = extractWebPushSubscriptions(rawData);
     const hasNativeExpoToken = isNativeExpoPushToken(rawData?.expoPushToken);
+
+    const alreadyStored = existing.some(
+      (item) =>
+        item &&
+        item.endpoint === entry.endpoint &&
+        item.keys?.p256dh === entry.keys.p256dh &&
+        item.keys?.auth === entry.keys.auth,
+    );
+    if (alreadyStored && !opts?.force) {
+      try {
+        localStorage.setItem(LOCAL_SUB_SIG_KEY, JSON.stringify({ sig, syncedAt: Date.now() }));
+      } catch {
+        /* ignore */
+      }
+      return entry;
+    }
 
     // Replace matching endpoint and keep up to 4 most recent device subscriptions
     const filtered = existing.filter(
@@ -200,6 +250,11 @@ async function saveSubscriptionToWorkerDoc(
         webPushSubscriptions: next,
         webPushUpdatedAt: serverTimestamp(),
       });
+      try {
+        localStorage.setItem(LOCAL_SUB_SIG_KEY, JSON.stringify({ sig, syncedAt: Date.now() }));
+      } catch {
+        /* ignore */
+      }
       return entry;
     } catch (primaryErr) {
       // 2. Fallback for older Firestore rules ONLY if `expoPushToken` is NOT a native Expo APK token
@@ -207,6 +262,11 @@ async function saveSubscriptionToWorkerDoc(
         await updateDoc(ref, {
           expoPushToken: `webp:${JSON.stringify(next)}`,
         });
+        try {
+          localStorage.setItem(LOCAL_SUB_SIG_KEY, JSON.stringify({ sig, syncedAt: Date.now() }));
+        } catch {
+          /* ignore */
+        }
         return entry;
       }
       console.warn("[WebPush] Primary save failed & native expoPushToken protected:", primaryErr);
@@ -518,6 +578,11 @@ export async function sendWebPushToWorkers(
   const goneEndpoints: string[] = [];
   const invalidExpoTokens: string[] = [];
 
+  const authHeaders = await getWorkerPushAuthHeaders();
+  if (!authHeaders) {
+    return { sent: 0, failed: 0, goneEndpoints: [] };
+  }
+
   const tasks: Promise<void>[] = [];
 
   if (allSubs.length > 0) {
@@ -542,7 +607,7 @@ export async function sendWebPushToWorkers(
           });
           const res = await fetch("/api/web-push", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: authHeaders,
             keepalive: payloadStr.length < 60_000,
             body: payloadStr,
           });
@@ -587,7 +652,7 @@ export async function sendWebPushToWorkers(
           const payloadStr = JSON.stringify({ messages });
           const res = await fetch("/api/expo-push", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: authHeaders,
             keepalive: payloadStr.length < 60_000,
             body: payloadStr,
           });
@@ -639,6 +704,7 @@ export async function sendWebPushToAdmins(
   db: Firestore,
   opts: {
     roles: Array<"super_admin" | "ops_admin" | "account_manager" | "hr_admin">;
+    targetEmails?: string[];
     title: string;
     body: string;
     url?: string;
@@ -651,6 +717,10 @@ export async function sendWebPushToAdmins(
   },
 ): Promise<void> {
   const subMap = new Map<string, StoredPushSubscription>();
+  const targetEmailSet =
+    Array.isArray(opts.targetEmails) && opts.targetEmails.length > 0
+      ? new Set(opts.targetEmails.map((e) => e.trim().toLowerCase()).filter(Boolean))
+      : null;
 
   const collectFromDoc = (data: Record<string, unknown> | undefined) => {
     if (!data) return;
@@ -667,6 +737,12 @@ export async function sendWebPushToAdmins(
       !(role && opts.roles.includes(role))
     ) {
       return;
+    }
+    if (targetEmailSet && normalizedRole === "ops_admin") {
+      const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+      if (!email || !targetEmailSet.has(email)) {
+        return;
+      }
     }
 
     if (Array.isArray(data.subscriptions)) {
@@ -706,6 +782,8 @@ export async function sendWebPushToAdmins(
   if (allSubs.length === 0) return;
 
   try {
+    const authHeaders = await getWorkerPushAuthHeaders();
+    if (!authHeaders) return;
     const payloadStr = JSON.stringify({
       subscriptions: allSubs,
       payload: {
@@ -722,7 +800,7 @@ export async function sendWebPushToAdmins(
     });
     await fetch("/api/web-push", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       keepalive: payloadStr.length < 60_000,
       body: payloadStr,
     });

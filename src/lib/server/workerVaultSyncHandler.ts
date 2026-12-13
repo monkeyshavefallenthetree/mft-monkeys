@@ -23,6 +23,7 @@ import {
 } from "@/lib/worker/projectVault";
 import {
   extractBearerToken,
+  firestoreGetDocument,
   verifyApprovedWorkerToken,
   type WorkerAuthDeps,
 } from "@/lib/server/workerAiAuth";
@@ -164,35 +165,43 @@ export async function handleWorkerVaultSyncPost(params: {
     };
   }
 
+  const upsertPayload: Record<string, unknown> = {
+    id,
+    project_id: projectId,
+    project_name: projectName,
+    client_name: clientName,
+    title,
+    url: safeUrl,
+    platform,
+    platform_label: platformLabel,
+    category,
+    category_label: categoryLabel,
+    month_key: monthKey,
+    month_label: monthLabel,
+    description,
+    tags,
+    created_by_uid: auth.uid,
+    created_by_name: createdByName,
+    updated_by_name: updatedByName,
+    updated_at: updatedAtIso,
+    search_text: searchText,
+  };
+
   try {
-    const { error } = await sb.from("client_vault_index").upsert(
-      {
-        id,
-        project_id: projectId,
-        project_name: projectName,
-        client_name: clientName,
-        title,
-        url: safeUrl,
-        platform,
-        platform_label: platformLabel,
-        category,
-        category_label: categoryLabel,
-        month_key: monthKey,
-        month_label: monthLabel,
-        description,
-        tags,
-        created_by_name: createdByName,
-        updated_by_name: updatedByName,
-        updated_at: updatedAtIso,
-        search_text: searchText,
-      },
-      { onConflict: "id" },
-    );
+    let { error } = await sb.from("client_vault_index").upsert(upsertPayload, { onConflict: "id" });
+
+    // Graceful backward compatibility before 20261213000003 migration is applied in Postgres
+    if (error && /created_by_uid/i.test(error.message || "")) {
+      const legacyPayload = { ...upsertPayload };
+      delete legacyPayload.created_by_uid;
+      ({ error } = await sb.from("client_vault_index").upsert(legacyPayload, { onConflict: "id" }));
+    }
 
     if (error) {
+      console.error("[workerVaultSyncHandler] Supabase upsert error:", error.message);
       return {
-        status: 200,
-        body: { ok: true, configured: true, source: "fallback", id, error: error.message },
+        status: 503,
+        body: { ok: false, configured: true, source: "error", id, error: "Vault index sync failed." },
       };
     }
 
@@ -201,14 +210,15 @@ export async function handleWorkerVaultSyncPost(params: {
       body: { ok: true, configured: true, source: "supabase", id },
     };
   } catch (err) {
+    console.error("[workerVaultSyncHandler] Supabase upsert exception:", err);
     return {
-      status: 200,
+      status: 503,
       body: {
-        ok: true,
+        ok: false,
         configured: true,
-        source: "fallback",
+        source: "error",
         id,
-        error: err instanceof Error ? err.message : "Vault upsert failed.",
+        error: "Vault index sync failed.",
       },
     };
   }
@@ -237,6 +247,24 @@ export async function handleWorkerVaultSyncDelete(params: {
     return { status: 400, body: { error: "Valid vault item id is required." } };
   }
 
+  // Verify Firestore ownership if the vault item document still exists (blocks workers deleting peers' live links)
+  if (projectId) {
+    const existingFsDoc = await firestoreGetDocument(
+      `projects/${encodeURIComponent(projectId)}/vaultItems/${encodeURIComponent(id)}`,
+      auth.idToken,
+      params.deps,
+    ).catch(() => null);
+    if (existingFsDoc) {
+      const ownerUid = String(existingFsDoc.data.createdByUid || "").trim();
+      if (ownerUid && ownerUid !== auth.uid) {
+        return {
+          status: 403,
+          body: { error: "Forbidden: you can only delete vault links you created." },
+        };
+      }
+    }
+  }
+
   const sb = getSupabaseServerClient({
     env: params.deps?.env,
     fetchImpl: params.deps?.fetchImpl,
@@ -250,6 +278,22 @@ export async function handleWorkerVaultSyncDelete(params: {
   }
 
   try {
+    // Also verify Supabase row ownership when `created_by_uid` is stored
+    const existingRes = await sb
+      .from("client_vault_index")
+      .select("id, created_by_uid")
+      .eq("id", id)
+      .limit(1);
+    const existingRow = Array.isArray(existingRes.data)
+      ? (existingRes.data[0] as { id?: string; created_by_uid?: string | null } | undefined)
+      : undefined;
+    if (existingRow?.created_by_uid && existingRow.created_by_uid !== auth.uid) {
+      return {
+        status: 403,
+        body: { error: "Forbidden: you can only delete vault links you created." },
+      };
+    }
+
     let q = sb.from("client_vault_index").delete().eq("id", id);
     if (projectId) {
       q = q.eq("project_id", projectId);
@@ -257,9 +301,10 @@ export async function handleWorkerVaultSyncDelete(params: {
     const { error } = await q;
 
     if (error) {
+      console.error("[workerVaultSyncHandler] Supabase delete error:", error.message);
       return {
-        status: 200,
-        body: { ok: true, configured: true, source: "fallback", id, error: error.message },
+        status: 503,
+        body: { ok: false, configured: true, source: "error", id, error: "Vault index delete failed." },
       };
     }
 
@@ -268,14 +313,15 @@ export async function handleWorkerVaultSyncDelete(params: {
       body: { ok: true, configured: true, source: "supabase", id },
     };
   } catch (err) {
+    console.error("[workerVaultSyncHandler] Supabase delete exception:", err);
     return {
-      status: 200,
+      status: 503,
       body: {
-        ok: true,
+        ok: false,
         configured: true,
-        source: "fallback",
+        source: "error",
         id,
-        error: err instanceof Error ? err.message : "Vault delete failed.",
+        error: "Vault index delete failed.",
       },
     };
   }

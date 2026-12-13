@@ -11,6 +11,7 @@ import {
   type WorkerReimbursement,
 } from "@/lib/worker/reimbursements";
 import {
+  POLICY_2026_DEFAULTS,
   REIMBURSEMENT_STAGE_AR,
   toArabicDigits,
   validateReimbursement,
@@ -132,9 +133,11 @@ function ImageSlot({
 export default function ExpensesPanel({
   db,
   worker,
+  invoiceTolerancePct = 0,
 }: {
   db: Firestore;
   worker: { uid: string; name: string; email?: string };
+  invoiceTolerancePct?: number;
 }) {
   const [rows, setRows] = useState<WorkerReimbursement[]>([]);
   const [loading, setLoading] = useState(true);
@@ -220,7 +223,10 @@ export default function ExpensesPanel({
         attachmentKinds: shot ? [kind] : [],
         imageHashes: shot ? [shot.sha256] : [],
       },
-      { knownHashes: rows.flatMap((r) => r.imageHashes ?? []) },
+      {
+        knownHashes: rows.flatMap((r) => r.imageHashes ?? []),
+        cfg: { ...POLICY_2026_DEFAULTS, invoiceTolerancePct: invoiceTolerancePct ?? 0 },
+      },
     );
     const blocking = flags.filter((f) => f.severity === "error");
     if (!purpose.trim()) return toast.warning("اكتب الغرض من المصروف");
@@ -599,18 +605,39 @@ export default function ExpensesPanel({
         </div>
       </div>
 
-      {invoiceFor && <InvoiceModal db={db} r={invoiceFor} onClose={() => setInvoiceFor(null)} />}
+      {invoiceFor && (
+        <InvoiceModal
+          db={db}
+          r={invoiceFor}
+          invoiceTolerancePct={invoiceTolerancePct}
+          onClose={() => setInvoiceFor(null)}
+        />
+      )}
     </section>
   );
 }
 
-function InvoiceModal({ db, r, onClose }: { db: Firestore; r: WorkerReimbursement; onClose: () => void }) {
+function InvoiceModal({
+  db,
+  r,
+  invoiceTolerancePct = 0,
+  onClose,
+}: {
+  db: Firestore;
+  r: WorkerReimbursement;
+  invoiceTolerancePct?: number;
+  onClose: () => void;
+}) {
   const [img, setImg] = useState<CompressedImage | null>(null);
   const [amount, setAmount] = useState(String(r.approvedAmount ?? r.amount ?? ""));
   const [kind, setKind] = useState<"invoice" | "proforma">("invoice");
   const [busy, setBusy] = useState(false);
   const amt = Number(amount);
-  const over = Number(r.approvedAmount) > 0 && amt > Number(r.approvedAmount);
+  const ceiling =
+    Number(r.approvedAmount) > 0
+      ? Number(r.approvedAmount) * (1 + Math.max(0, invoiceTolerancePct) / 100)
+      : 0;
+  const over = ceiling > 0 && amt > ceiling;
 
   const send = async () => {
     if (!img) return toast.warning("ارفع صورة الفاتورة");

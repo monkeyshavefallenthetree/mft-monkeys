@@ -48,12 +48,19 @@ export function subscribeProjectChat(
   let projMsgs: ProjectChatMessage[] = [];
 
   const emitMerged = () => {
-    const map = new Map<string, ProjectChatMessage>();
+    const merged: ProjectChatMessage[] = [];
     for (const m of [...projMsgs, ...taskMsgs]) {
-      const key = `${m.senderUid}_${m.text}_${m.createdAt?.toDate?.()?.getTime() ?? m.id}`;
-      if (!map.has(key)) map.set(key, m);
+      const t = m.createdAt?.toDate?.()?.getTime() ?? null;
+      const isDup = merged.some((existing) => {
+        if (existing.id === m.id) return true;
+        if (existing.senderUid !== m.senderUid || existing.text !== m.text) return false;
+        const et = existing.createdAt?.toDate?.()?.getTime() ?? null;
+        if (t === null || et === null) return true;
+        return Math.abs(et - t) <= 5_000;
+      });
+      if (!isDup) merged.push(m);
     }
-    const merged = Array.from(map.values()).sort((a, b) => {
+    merged.sort((a, b) => {
       const ta = a.createdAt?.toDate?.()?.getTime() ?? 0;
       const tb = b.createdAt?.toDate?.()?.getTime() ?? 0;
       return ta - tb;
@@ -99,6 +106,7 @@ export async function sendProjectMessage(
     senderName: string;
     senderTitle?: string;
     recipientWorkerIds?: string[];
+    ownerEmails?: string[];
   },
 ): Promise<void> {
   const trimmed = params.text.trim();
@@ -114,8 +122,8 @@ export async function sendProjectMessage(
     createdAt: serverTimestamp(),
   };
 
-  await addDoc(collection(db, "tasks", `project_${params.projectId}`, "messages"), msgData);
-  await addDoc(collection(db, "projects", params.projectId, "messages"), msgData).catch(() => {});
+  // Write once to canonical `projects/{projectId}/messages` (cuts writes by 50% & prevents duplicate bubbles)
+  await addDoc(collection(db, "projects", params.projectId, "messages"), msgData);
 
   const preview = trimmed.length > 80 ? `${trimmed.slice(0, 80)}…` : trimmed;
 
@@ -177,9 +185,13 @@ export async function sendProjectMessage(
     createdAt: serverTimestamp(),
   }).catch(() => {});
 
-  // 3. Notify Sherif (Super Admin) & Account Manager (ops_admin) via adminNotifications + Web Push
+  // 3. Notify Sherif (Super Admin) & ONLY the owning Account Manager(s) (zero cross-AM leak)
+  const cleanOwners = Array.from(
+    new Set((params.ownerEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean)),
+  );
   await notifyAdmins(db, {
-    targetRoles: ["super_admin", "ops_admin"],
+    targetRoles: cleanOwners.length > 0 ? ["super_admin", "ops_admin"] : ["super_admin"],
+    ...(cleanOwners.length > 0 ? { targetEmails: cleanOwners } : {}),
     category: "chat",
     eventType: "project_chat_message",
     title: `💬 ${params.projectName} (Group Chat)`,

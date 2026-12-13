@@ -15,6 +15,8 @@ export interface WorkerChatSessionMemory {
   facts: string[];
   pinnedNotes?: string[];
   activeTopics: string[];
+  memoryCleared?: boolean;
+  memoryResetAt?: number;
   updatedAt: number;
 }
 
@@ -118,11 +120,18 @@ export function sanitizeWorkerChatMemory(
       ? rec.updatedAt
       : Date.now();
 
+  const memoryCleared = rec.memoryCleared === true;
+  const memoryResetAt =
+    typeof rec.memoryResetAt === "number" && Number.isFinite(rec.memoryResetAt) && rec.memoryResetAt > 0
+      ? rec.memoryResetAt
+      : undefined;
+
   if (
     !summary &&
     facts.length === 0 &&
     pinnedNotes.length === 0 &&
-    activeTopics.length === 0
+    activeTopics.length === 0 &&
+    !memoryCleared
   ) {
     return undefined;
   }
@@ -132,6 +141,8 @@ export function sanitizeWorkerChatMemory(
     facts,
     ...(pinnedNotes.length > 0 ? { pinnedNotes } : {}),
     activeTopics,
+    ...(memoryCleared ? { memoryCleared: true } : {}),
+    ...(memoryResetAt ? { memoryResetAt } : {}),
     updatedAt,
   };
 }
@@ -277,5 +288,7 @@ export function buildWorkerMemorySignature(memory?: WorkerChatSessionMemory | nu
     f: memory.facts || [],
     p: memory.pinnedNotes || [],
     t: memory.activeTopics || [],
+    c: memory.memoryCleared ? 1 : 0,
+    r: memory.memoryResetAt ?? 0,
   });
 }

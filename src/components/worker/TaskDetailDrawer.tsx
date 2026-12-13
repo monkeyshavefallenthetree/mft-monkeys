@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Firestore } from "firebase/firestore";
-import { doc, updateDoc } from "firebase/firestore";
+import { doc, runTransaction } from "firebase/firestore";
 import type {
   BriefStrategyItem,
   ProjectRow,
@@ -390,23 +390,27 @@ export default function TaskDetailDrawer({
     if (editsBusy) return;
     setEditsBusy(true);
     try {
-      const current = sanitizeTaskEdits(task.edits);
       const actor = workerName || "Team Member";
       const nowIso = new Date().toISOString();
-      const updated = sanitizeTaskEdits(
-        current.map((ed) => {
-          if (ed.id !== editId) return ed;
-          const nextResolved = !ed.resolved;
-          return {
-            ...ed,
-            resolved: nextResolved,
-            resolvedAt: nextResolved ? nowIso : undefined,
-            resolvedByName: nextResolved ? actor : undefined,
-          };
-        }),
-      );
-      await updateDoc(doc(db, "tasks", task.id), { edits: updated });
-      task.edits = updated;
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestEdits = sanitizeTaskEdits(snap.data().edits);
+        const updated = sanitizeTaskEdits(
+          latestEdits.map((ed) => {
+            if (ed.id !== editId) return ed;
+            const nextResolved = !ed.resolved;
+            return {
+              ...ed,
+              resolved: nextResolved,
+              resolvedAt: nextResolved ? nowIso : undefined,
+              resolvedByName: nextResolved ? actor : undefined,
+            };
+          }),
+        );
+        tx.update(taskRef, { edits: updated });
+      });
       onTaskUpdated?.();
       toast.success("Edit status updated");
     } catch {
@@ -432,7 +436,6 @@ export default function TaskDetailDrawer({
     try {
       const actor = workerName || "Team Member";
       const addedTitle = newSubTitle.trim();
-      const current = sanitizeSubmissions(task.submissions);
       const nextItem = sanitizeSubmission({
         id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: addedTitle,
@@ -442,9 +445,14 @@ export default function TaskDetailDrawer({
         submittedByName: actor,
         submittedAt: new Date().toISOString(),
       });
-      const updated = sanitizeSubmissions([...current, nextItem]);
-      await updateDoc(doc(db, "tasks", task.id), { submissions: updated });
-      task.submissions = updated;
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestSubs = sanitizeSubmissions(snap.data().submissions);
+        const updated = sanitizeSubmissions([...latestSubs, nextItem]);
+        tx.update(taskRef, { submissions: updated });
+      });
       setNewSubTitle("");
       setNewSubLink("");
       setNewSubDesc("");
@@ -452,9 +460,10 @@ export default function TaskDetailDrawer({
       toast.success("Submission added");
 
       const assigner = getTaskAssignerLabel(task);
-      const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
+      const assignerEmail = (task.assignedByEmail || task.createdByEmail || "").trim().toLowerCase() || null;
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        targetRoles: assignerEmail ? ["super_admin", "ops_admin"] : ["super_admin"],
+        ...(assignerEmail ? { targetEmails: [assignerEmail] } : {}),
         category: "task",
         eventType: "task_submission_added",
         title: `New Deliverable Added: ${task.title || "Task"}`,
@@ -480,11 +489,16 @@ export default function TaskDetailDrawer({
     if (!canManage || statusKey === "completed" || submissionsBusy) return;
     setSubmissionsBusy(true);
     try {
-      const updated = sanitizeSubmissions(
-        submissionsList.filter((item) => item.id !== submissionId),
-      );
-      await updateDoc(doc(db, "tasks", task.id), { submissions: updated });
-      task.submissions = updated;
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestSubs = sanitizeSubmissions(snap.data().submissions);
+        const updated = sanitizeSubmissions(
+          latestSubs.filter((item) => item.id !== submissionId),
+        );
+        tx.update(taskRef, { submissions: updated });
+      });
       onTaskUpdated?.();
       toast.success("Submission removed");
     } catch {
@@ -509,22 +523,25 @@ export default function TaskDetailDrawer({
     setSubtasksBusy(true);
     try {
       const addedTitle = newSubtaskTitle.trim();
-      const current = getTaskBriefItems(task);
       const nextItem = sanitizeBriefItem({
         title: addedTitle,
         description: newSubtaskDesc,
         link: safeLink ?? undefined,
       });
-      const updatedBrief = sanitizeBriefItems([...current, nextItem]);
-      const mirrorSubtasks = sanitizeSubtasks(
-        updatedBrief.map((b) => ({ ...b, completed: false })),
-      );
-      await updateDoc(doc(db, "tasks", task.id), {
-        briefItems: updatedBrief,
-        subtasks: mirrorSubtasks,
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestBrief = getTaskBriefItems(snap.data() as TaskRow);
+        const updatedBrief = sanitizeBriefItems([...latestBrief, nextItem]);
+        const mirrorSubtasks = sanitizeSubtasks(
+          updatedBrief.map((b) => ({ ...b, completed: false })),
+        );
+        tx.update(taskRef, {
+          briefItems: updatedBrief,
+          subtasks: mirrorSubtasks,
+        });
       });
-      task.briefItems = updatedBrief;
-      task.subtasks = mirrorSubtasks;
       setNewSubtaskTitle("");
       setNewSubtaskDesc("");
       setNewSubtaskLink("");
@@ -532,9 +549,10 @@ export default function TaskDetailDrawer({
       toast.success("Brief & Strategy item added");
 
       const assigner = getTaskAssignerLabel(task);
-      const assignerEmail = task.assignedByEmail || task.createdByEmail || null;
+      const assignerEmail = (task.assignedByEmail || task.createdByEmail || "").trim().toLowerCase() || null;
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        targetRoles: assignerEmail ? ["super_admin", "ops_admin"] : ["super_admin"],
+        ...(assignerEmail ? { targetEmails: [assignerEmail] } : {}),
         category: "task",
         eventType: "brief_item_added",
         title: `Brief & Strategy Updated: ${task.title || "Task"}`,
@@ -584,28 +602,31 @@ export default function TaskDetailDrawer({
     }
     setSubtasksBusy(true);
     try {
-      const current = getTaskBriefItems(task);
-      const updatedBrief = sanitizeBriefItems(
-        current.map((item) =>
-          item.id === editingSubtaskId
-            ? sanitizeBriefItem({
-                ...item,
-                title: editTitle,
-                description: editDesc,
-                link: safeLink ?? undefined,
-              })
-            : item,
-        ),
-      );
-      const mirrorSubtasks = sanitizeSubtasks(
-        updatedBrief.map((b) => ({ ...b, completed: false })),
-      );
-      await updateDoc(doc(db, "tasks", task.id), {
-        briefItems: updatedBrief,
-        subtasks: mirrorSubtasks,
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestBrief = getTaskBriefItems(snap.data() as TaskRow);
+        const updatedBrief = sanitizeBriefItems(
+          latestBrief.map((item) =>
+            item.id === editingSubtaskId
+              ? sanitizeBriefItem({
+                  ...item,
+                  title: editTitle,
+                  description: editDesc,
+                  link: safeLink ?? undefined,
+                })
+              : item,
+          ),
+        );
+        const mirrorSubtasks = sanitizeSubtasks(
+          updatedBrief.map((b) => ({ ...b, completed: false })),
+        );
+        tx.update(taskRef, {
+          briefItems: updatedBrief,
+          subtasks: mirrorSubtasks,
+        });
       });
-      task.briefItems = updatedBrief;
-      task.subtasks = mirrorSubtasks;
       setEditingSubtaskId(null);
       setEditTitle("");
       setEditDesc("");
@@ -630,18 +651,22 @@ export default function TaskDetailDrawer({
     if (!canManage || subtasksBusy) return;
     setSubtasksBusy(true);
     try {
-      const updatedBrief = sanitizeBriefItems(
-        briefItemsList.filter((item) => item.id !== itemId),
-      );
-      const mirrorSubtasks = sanitizeSubtasks(
-        updatedBrief.map((b) => ({ ...b, completed: false })),
-      );
-      await updateDoc(doc(db, "tasks", task.id), {
-        briefItems: updatedBrief,
-        subtasks: mirrorSubtasks,
+      const taskRef = doc(db, "tasks", task.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(taskRef);
+        if (!snap.exists()) return;
+        const latestBrief = getTaskBriefItems(snap.data() as TaskRow);
+        const updatedBrief = sanitizeBriefItems(
+          latestBrief.filter((item) => item.id !== itemId),
+        );
+        const mirrorSubtasks = sanitizeSubtasks(
+          updatedBrief.map((b) => ({ ...b, completed: false })),
+        );
+        tx.update(taskRef, {
+          briefItems: updatedBrief,
+          subtasks: mirrorSubtasks,
+        });
       });
-      task.briefItems = updatedBrief;
-      task.subtasks = mirrorSubtasks;
       onTaskUpdated?.();
     } catch {
       toast.error("Failed to delete brief item");

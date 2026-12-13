@@ -129,3 +129,14 @@ export function cairoDayGap(fromYmd: string, toYmd: string): number {
   const msB = Date.UTC(Number(b[1]), Number(b[2]) - 1, Number(b[3]), 12, 0, 0);
   return Math.round((msB - msA) / 86_400_000);
 }
+
+/** Shifts a YYYY-MM-DD calendar date by `deltaDays` (TZ-independent UTC noon math). */
+export function addDaysToYmd(dateYmd: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateYmd || "");
+  if (!m) return cairoYmd();
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays, 12, 0, 0));
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const da = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${da}`;
+}

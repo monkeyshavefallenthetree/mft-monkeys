@@ -1,22 +1,41 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import webpush from "web-push";
+import { extractBearerToken, verifyApprovedWorkerToken } from "@/lib/server/workerAiAuth";
+import { isAllowedWebPushEndpoint } from "@/lib/server/pushValidation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const VAPID_PUBLIC_KEY =
-  process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
+const DEFAULT_VAPID_PUBLIC_KEY =
   "BC4qV_AA_NGWwJUuOf3I5pKrblvWSHOhhSdY-F0ENgdfzZ3tqFEGPG6HcIj0tv-i8yGkeJA5puekWty8rLH5KQM";
 
-const VAPID_PRIVATE_KEY =
-  process.env.VAPID_PRIVATE_KEY ||
-  "af3SqNjdI2lIBaIVJKL4jzjydfPpHJKT8Q1YkvmWxrk";
-
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@mft.com";
-
-/** Maximum UTF-8 byte length safely below Apple APNs / FCM 4KB Web Push limit. */
 const MAX_PAYLOAD_BYTES = 3600;
+const MAX_SUBSCRIPTIONS_PER_REQUEST = 50;
+const MAX_DELAY_MS = 3000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_CALLS = 60;
+const uidRateBuckets = new Map<string, number[]>();
+
+function getVapidConfig() {
+  return {
+    publicKey: (process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || DEFAULT_VAPID_PUBLIC_KEY).trim(),
+    privateKey: (process.env.VAPID_PRIVATE_KEY || "").trim(),
+    subject: (process.env.VAPID_SUBJECT || "mailto:admin@mft.com").trim(),
+  };
+}
+
+function checkRateLimit(uid: string): boolean {
+  const now = Date.now();
+  const prev = (uidRateBuckets.get(uid) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (prev.length >= RATE_LIMIT_MAX_CALLS) {
+    uidRateBuckets.set(uid, prev);
+    return false;
+  }
+  prev.push(now);
+  uidRateBuckets.set(uid, prev);
+  return true;
+}
 
 function base64UrlToBuffer(str: string): Buffer {
   const padding = "=".repeat((4 - (str.length % 4)) % 4);
@@ -29,6 +48,12 @@ function bufferToBase64Url(buf: Buffer): string {
 }
 
 function validateVapidKeypair(subject: string, pub: string, priv: string): { valid: boolean; reason?: string } {
+  if (!priv) {
+    return { valid: false, reason: "VAPID_PRIVATE_KEY is not configured" };
+  }
+  if (!pub) {
+    return { valid: false, reason: "VAPID_PUBLIC_KEY is not configured" };
+  }
   if (!/^mailto:|^https:\/\//i.test(subject)) {
     return { valid: false, reason: "VAPID_SUBJECT must start with mailto: or https://" };
   }
@@ -48,15 +73,19 @@ function validateVapidKeypair(subject: string, pub: string, priv: string): { val
   }
 }
 
-let configured = false;
-function ensureVapid() {
-  if (configured) return;
-  const check = validateVapidKeypair(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+let configuredSig = "";
+function ensureVapid(): { valid: boolean; reason?: string } {
+  const cfg = getVapidConfig();
+  const check = validateVapidKeypair(cfg.subject, cfg.publicKey, cfg.privateKey);
   if (!check.valid) {
-    console.error("[web-push] VAPID configuration error:", check.reason);
+    return check;
   }
-  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
-  configured = true;
+  const sig = `${cfg.subject}|${cfg.publicKey}|${cfg.privateKey}`;
+  if (configuredSig !== sig) {
+    webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+    configuredSig = sig;
+  }
+  return { valid: true };
 }
 
 function truncateUtf8(str: string, maxChars: number): string {
@@ -128,10 +157,11 @@ type WebPushPayload = {
 };
 
 export async function GET() {
-  const check = validateVapidKeypair(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+  const cfg = getVapidConfig();
+  const check = validateVapidKeypair(cfg.subject, cfg.publicKey, cfg.privateKey);
   return NextResponse.json(
     {
-      publicKey: VAPID_PUBLIC_KEY,
+      publicKey: cfg.publicKey,
       vapidValid: check.valid,
     },
     {
@@ -144,7 +174,30 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    ensureVapid();
+    const auth = await verifyApprovedWorkerToken(extractBearerToken(req.headers.get("authorization")));
+    if (!auth.ok) {
+      return NextResponse.json(
+        { error: auth.error, sent: 0, failed: 0, goneEndpoints: [], errors: [] },
+        { status: auth.status },
+      );
+    }
+
+    if (!checkRateLimit(auth.uid)) {
+      return NextResponse.json(
+        { error: "Too many push requests. Please slow down.", sent: 0, failed: 0, goneEndpoints: [], errors: [] },
+        { status: 429 },
+      );
+    }
+
+    const vapidCheck = ensureVapid();
+    if (!vapidCheck.valid) {
+      console.error("[web-push] VAPID configuration error:", vapidCheck.reason);
+      return NextResponse.json(
+        { error: "Web push service is not configured", sent: 0, failed: 0, goneEndpoints: [], errors: [] },
+        { status: 503 },
+      );
+    }
+
     const body = (await req.json()) as {
       subscriptions?: StoredPushSubscription[];
       payload?: WebPushPayload;
@@ -160,23 +213,41 @@ export async function POST(req: NextRequest) {
     if (subs.length === 0) {
       return NextResponse.json({ sent: 0, failed: 0, goneEndpoints: [], errors: [] });
     }
+    if (subs.length > MAX_SUBSCRIPTIONS_PER_REQUEST) {
+      return NextResponse.json(
+        { error: `Too many subscriptions (max ${MAX_SUBSCRIPTIONS_PER_REQUEST})` },
+        { status: 400 },
+      );
+    }
 
-    const delayMs = typeof body.delayMs === "number" ? Math.min(Math.max(0, body.delayMs), 8000) : 0;
+    const delayMs = typeof body.delayMs === "number" ? Math.min(Math.max(0, body.delayMs), MAX_DELAY_MS) : 0;
     if (delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
 
-    const validSubs = subs.filter(
-      (s) => s && typeof s.endpoint === "string" && s.keys?.p256dh && s.keys?.auth,
-    );
+    const errors: Array<{ endpoint: string; statusCode: number; code: string }> = [];
+    const validSubs = subs.filter((s) => {
+      if (!s || typeof s.endpoint !== "string" || !s.keys?.p256dh || !s.keys?.auth) return false;
+      if (!isAllowedWebPushEndpoint(s.endpoint)) {
+        errors.push({ endpoint: s.endpoint.slice(0, 120), statusCode: 400, code: "disallowed_endpoint" });
+        return false;
+      }
+      return true;
+    });
+
+    if (validSubs.length === 0 && errors.length > 0) {
+      return NextResponse.json(
+        { error: "No allowed push subscription endpoints provided", sent: 0, failed: errors.length, goneEndpoints: [], errors },
+        { status: 400 },
+      );
+    }
 
     const serialized = serializeCappedPayload(payload);
     const topic = sanitizeTopic(payload.topic);
 
     let sent = 0;
-    let failed = 0;
+    let failed = errors.length;
     const goneEndpoints: string[] = [];
-    const errors: Array<{ endpoint: string; statusCode: number; code: string }> = [];
 
     await Promise.all(
       validSubs.map(async (sub) => {

@@ -666,10 +666,10 @@ await test("5. Worker per-chat memory isolation, guardrail injection stripping, 
   assert.equal(getSara.status, 200);
   assert.equal((getSara.body.sessions as unknown[]).length, 0, "Sara must never read Omar's chat/memory");
 
-  // 5d. Static guard confirming 15s Firestore periodic write loop is eliminated in DashboardApp.tsx
+  // 5d. Static guard confirming periodic Firestore workSessions heartbeat write loops are eliminated in DashboardApp.tsx
   const dashCode = fs.readFileSync(path.join(SRC, "components/worker/DashboardApp.tsx"), "utf8");
   assert.equal(dashCode.includes("lastSyncRef.current > 15_000"), false, "15s Firestore write loop must be removed");
-  assert.ok(dashCode.includes("lastSyncRef.current > 300_000"), "Periodic shift sync must be throttled to 300_000ms (5 min)");
+  assert.equal(dashCode.includes("lastSyncRef.current > 300_000"), false, "5-min periodic workSessions heartbeat loop must be removed");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failures.length} failed.`);

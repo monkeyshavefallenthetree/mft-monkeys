@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { collection, onSnapshot, query, where } from "firebase/firestore";
 import type { Firestore } from "firebase/firestore";
+import { addDaysToYmd } from "@/lib/worker/cairoTime";
 import type { ExceptionRow } from "@/lib/worker/exceptions";
 import type { HrSettings } from "@/lib/worker/hrShared";
 import {
@@ -41,25 +42,45 @@ export default function WorkerWeeklyHoursCard({
 
   useEffect(() => {
     if (!uid) return;
-    // Single-field equality filter on own workerId (no composite index required, strict self-scope)
-    const q = query(collection(db, "workSessions"), where("workerId", "==", uid));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const docs: RawWorkSessionDoc[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<RawWorkSessionDoc, "id">),
-        }));
-        setSessions(docs);
-        setLoading(false);
-      },
-      (err) => {
-        console.warn("[weeklyHours listener]", err.message);
-        setLoading(false);
-      },
+    let disposed = false;
+    let unsubFallback: (() => void) | null = null;
+    const windowStartYmd = addDaysToYmd(todayCairoYmd, -8);
+
+    const qBounded = query(
+      collection(db, "workSessions"),
+      where("workerId", "==", uid),
+      where("date", ">=", windowStartYmd),
     );
-    return () => unsub();
-  }, [db, uid]);
+    const qFallback = query(collection(db, "workSessions"), where("workerId", "==", uid));
+
+    const attach = (targetQ: ReturnType<typeof query>, allowFallback: boolean) =>
+      onSnapshot(
+        targetQ,
+        (snap) => {
+          const docs: RawWorkSessionDoc[] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<RawWorkSessionDoc, "id">),
+          }));
+          setSessions(docs);
+          setLoading(false);
+        },
+        (err) => {
+          if (allowFallback && !disposed && err?.code === "failed-precondition") {
+            unsubFallback = attach(qFallback, false);
+            return;
+          }
+          console.warn("[weeklyHours listener]", err.message);
+          setLoading(false);
+        },
+      );
+
+    const unsub = attach(qBounded, true);
+    return () => {
+      disposed = true;
+      unsub();
+      unsubFallback?.();
+    };
+  }, [db, uid, todayCairoYmd]);
 
   const summary = useMemo(
     () =>

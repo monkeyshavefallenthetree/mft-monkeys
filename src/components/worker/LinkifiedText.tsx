@@ -152,6 +152,214 @@ export function stripRichHtml(text?: string | null): string {
     .trim();
 }
 
+const ALLOWED_EDITOR_TAGS = new Set([
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "p",
+  "div",
+  "span",
+  "mark",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "u",
+  "s",
+  "strike",
+  "ul",
+  "ol",
+  "li",
+  "blockquote",
+  "br",
+  "a",
+]);
+
+const DROP_SUBTREE_TAGS = new Set([
+  "script",
+  "style",
+  "xml",
+  "head",
+  "title",
+  "meta",
+  "link",
+  "base",
+  "svg",
+  "math",
+  "noscript",
+  "iframe",
+  "object",
+  "embed",
+  "form",
+  "input",
+  "button",
+  "textarea",
+  "select",
+  "option",
+  "img",
+  "video",
+  "audio",
+  "source",
+  "picture",
+  "canvas",
+  "template",
+  "portal",
+  "o:p",
+]);
+
+const SAFE_CSS_COLOR_RE =
+  /^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|transparent|[a-z]{3,20})$/i;
+
+function isSafeCssColor(val: string): boolean {
+  return SAFE_CSS_COLOR_RE.test(val.trim());
+}
+
+export function sanitizeSafeHttpHref(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /^(?:javascript|data|vbscript|file):/i.test(trimmed)) return null;
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^www\./i.test(trimmed)
+      ? `https://${trimmed}`
+      : null;
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function serializeSafeInlineStyle(styleAttr: string | null, colorAttr?: string | null): string {
+  const declarations: string[] = [];
+  let hasColor = false;
+  if (styleAttr) {
+    for (const part of styleAttr.split(";")) {
+      const [rawProp, ...rawValParts] = part.split(":");
+      if (!rawProp || rawValParts.length === 0) continue;
+      const prop = rawProp.trim().toLowerCase();
+      const val = rawValParts.join(":").trim();
+      if (!val || /url\s*\(|expression\s*\(|javascript:|@import|behavior\s*:/i.test(val)) continue;
+      if (prop === "color" && isSafeCssColor(val)) {
+        declarations.push(`color:${val}`);
+        hasColor = true;
+      } else if ((prop === "background-color" || prop === "background") && isSafeCssColor(val)) {
+        declarations.push(`background-color:${val}`);
+      } else if (prop === "font-weight" && /^(?:bold|normal|bolder|lighter|[1-9]00)$/i.test(val)) {
+        declarations.push(`font-weight:${val}`);
+      } else if (prop === "font-style" && /^(?:italic|normal|oblique)$/i.test(val)) {
+        declarations.push(`font-style:${val}`);
+      } else if (prop === "text-decoration" && /^(?:underline|line-through|none)$/i.test(val)) {
+        declarations.push(`text-decoration:${val}`);
+      } else if (prop === "text-align" && /^(?:left|right|center|justify|start|end)$/i.test(val)) {
+        declarations.push(`text-align:${val}`);
+      }
+    }
+  }
+  if (!hasColor && colorAttr && isSafeCssColor(colorAttr)) {
+    declarations.push(`color:${colorAttr.trim()}`);
+  }
+  return declarations.join(";");
+}
+
+function serializeSanitizedNode(node: ChildNode): string {
+  if (node.nodeType === 3 /* Node.TEXT_NODE */) {
+    return escapeHtmlText((node.textContent || "").replace(/\u00a0/g, " "));
+  }
+  if (node.nodeType !== 1 /* Node.ELEMENT_NODE */) return "";
+  const el = node as HTMLElement;
+  const rawTag = el.tagName.toLowerCase();
+  if (DROP_SUBTREE_TAGS.has(rawTag)) return "";
+
+  const tag = rawTag === "font" ? "span" : rawTag;
+  const inner = Array.from(el.childNodes).map((c) => serializeSanitizedNode(c)).join("");
+
+  if (!ALLOWED_EDITOR_TAGS.has(tag)) {
+    return inner;
+  }
+  if (tag === "br") return "<br>";
+
+  const safeStyle = serializeSafeInlineStyle(el.getAttribute("style"), el.getAttribute("color"));
+  const stylePart = safeStyle ? ` style="${escapeHtmlText(safeStyle)}"` : "";
+
+  if (tag === "a") {
+    const safeHref = sanitizeSafeHttpHref(el.getAttribute("href"));
+    if (!safeHref) {
+      return stylePart ? `<span${stylePart}>${inner}</span>` : inner;
+    }
+    return `<a href="${escapeHtmlText(safeHref)}" target="_blank" rel="noopener noreferrer"${stylePart}>${inner}</a>`;
+  }
+
+  return `<${tag}${stylePart}>${inner}</${tag}>`;
+}
+
+/**
+ * Strict allowlist HTML sanitizer for `contentEditable` (`RichDescriptionEditor`) and persistence.
+ * Uses `DOMParser` in the browser with a safe non-DOM fallback for SSR/Node execution.
+ */
+export function sanitizeRichHtmlForEditor(raw?: string | null): string {
+  if (!raw) return "";
+  const normalized = normalizeRichHtml(raw);
+  if (!normalized) return "";
+
+  if (typeof DOMParser !== "undefined") {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(normalized, "text/html");
+    return Array.from(doc.body.childNodes)
+      .map((node) => serializeSanitizedNode(node))
+      .join("");
+  }
+
+  let safe = normalized
+    .replace(
+      /<(script|style|xml|head|title|svg|math|noscript|iframe|object|embed|form|textarea|select|template|portal)\b[^>]*>[\s\S]*?<\/\1>/gi,
+      "",
+    )
+    .replace(/<\/?(?:img|video|audio|source|picture|canvas|input|button|meta|link|base|svg|iframe|object|embed|script|style)\b[^>]*\/?>/gi, "");
+
+  safe = safe.replace(/<\/?([a-z][a-z0-9:_-]*)(\s[^>]*)?\/?>/gi, (full, rawTag: string, rawAttrs?: string) => {
+    const lower = rawTag.toLowerCase();
+    const isClose = full.startsWith("</");
+    const tag = lower === "font" ? "span" : lower;
+    if (!ALLOWED_EDITOR_TAGS.has(tag)) return "";
+    if (isClose) return tag === "br" ? "" : `</${tag}>`;
+    if (tag === "br") return "<br>";
+
+    const attrs = rawAttrs || "";
+    const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    const colorMatch = /\bcolor\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    const safeStyle = serializeSafeInlineStyle(
+      styleMatch ? (styleMatch[1] ?? styleMatch[2] ?? null) : null,
+      colorMatch ? (colorMatch[1] ?? colorMatch[2] ?? null) : null,
+    );
+    const stylePart = safeStyle ? ` style="${escapeHtmlText(safeStyle)}"` : "";
+
+    if (tag === "a") {
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+      const safeHref = sanitizeSafeHttpHref(hrefMatch ? (hrefMatch[1] ?? hrefMatch[2] ?? null) : null);
+      if (!safeHref) return `<span${stylePart}>`;
+      return `<a href="${escapeHtmlText(safeHref)}" target="_blank" rel="noopener noreferrer"${stylePart}>`;
+    }
+
+    return `<${tag}${stylePart}>`;
+  });
+
+  return safe;
+}
+
 function parseSafeInlineStyle(styleAttr: string | null): React.CSSProperties {
   if (!styleAttr) return {};
   const out: React.CSSProperties = {};
@@ -162,12 +370,17 @@ function parseSafeInlineStyle(styleAttr: string | null): React.CSSProperties {
     const prop = rawProp.trim().toLowerCase();
     const val = rawValParts.join(":").trim();
     if (!val || /url\s*\(|expression\s*\(|javascript:/i.test(val)) continue;
-    if (prop === "color") out.color = val;
-    else if (prop === "background-color" || prop === "background") out.backgroundColor = val;
-    else if (prop === "font-weight") out.fontWeight = val as React.CSSProperties["fontWeight"];
-    else if (prop === "font-style") out.fontStyle = val as React.CSSProperties["fontStyle"];
-    else if (prop === "text-decoration") out.textDecoration = val;
-    else if (prop === "text-align") out.textAlign = val as React.CSSProperties["textAlign"];
+    if (prop === "color" && isSafeCssColor(val)) out.color = val;
+    else if ((prop === "background-color" || prop === "background") && isSafeCssColor(val)) out.backgroundColor = val;
+    else if (prop === "font-weight" && /^(?:bold|normal|bolder|lighter|[1-9]00)$/i.test(val)) {
+      out.fontWeight = val as React.CSSProperties["fontWeight"];
+    } else if (prop === "font-style" && /^(?:italic|normal|oblique)$/i.test(val)) {
+      out.fontStyle = val as React.CSSProperties["fontStyle"];
+    } else if (prop === "text-decoration" && /^(?:underline|line-through|none)$/i.test(val)) {
+      out.textDecoration = val;
+    } else if (prop === "text-align" && /^(?:left|right|center|justify|start|end)$/i.test(val)) {
+      out.textAlign = val as React.CSSProperties["textAlign"];
+    }
   }
   return out;
 }
@@ -359,12 +572,18 @@ function renderDomNode(
     case "br":
       return <br key={key} />;
     case "a": {
-      const rawHref = el.getAttribute("href") || "";
-      const href = /^https?:\/\//i.test(rawHref.trim()) ? rawHref.trim() : `https://${rawHref.trim()}`;
+      const safeHref = sanitizeSafeHttpHref(el.getAttribute("href"));
+      if (!safeHref) {
+        return (
+          <span key={key} style={style}>
+            {children}
+          </span>
+        );
+      }
       return (
         <a
           key={key}
-          href={href}
+          href={safeHref}
           style={style}
           target="_blank"
           rel="noopener noreferrer"

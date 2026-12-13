@@ -1,6 +1,12 @@
 import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
 import { getAuth, type Auth } from "firebase/auth";
-import { getFirestore, initializeFirestore, type Firestore } from "firebase/firestore";
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from "firebase/firestore";
 import { getAnalytics, type Analytics, isSupported } from "firebase/analytics";
 
 export type FirebaseInit = {
@@ -48,12 +54,24 @@ export function getFirebase(): FirebaseInit | null {
   const app = getApps().length === 0 ? initializeApp(config) : getApps()[0]!;
   const db = (() => {
     try {
+      const cacheOpts =
+        typeof window !== "undefined"
+          ? { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }
+          : {};
       return initializeFirestore(app, {
         ignoreUndefinedProperties: true,
         experimentalAutoDetectLongPolling: true,
+        ...cacheOpts,
       });
     } catch {
-      return getFirestore(app);
+      try {
+        return initializeFirestore(app, {
+          ignoreUndefinedProperties: true,
+          experimentalAutoDetectLongPolling: true,
+        });
+      } catch {
+        return getFirestore(app);
+      }
     }
   })();
 

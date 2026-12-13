@@ -102,6 +102,8 @@ export type TasksPanelProps = {
   externalFilter?: TasksExternalFilter | null;
   /** Optional live unread chat notifications passed from DashboardApp to avoid a duplicate listener. */
   chatNotifications?: ChatNotification[];
+  /** Optional real-time assigned tasks stream from DashboardApp to merge live updates. */
+  liveTasks?: TaskRow[];
 };
 
 const DEPTS = [
@@ -252,6 +254,7 @@ export default function TasksPanel({
   onOpenProjectVault,
   externalFilter,
   chatNotifications: externalChatNotifications,
+  liveTasks,
 }: TasksPanelProps) {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [projects, setProjects] = useState<ProjectRow[]>([]);
@@ -472,6 +475,22 @@ export default function TasksPanel({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Merge live real-time task snapshots from DashboardApp so changes reflect immediately without full reloads
+  useEffect(() => {
+    if (!liveTasks || liveTasks.length === 0) return;
+    const liveById = new Map(liveTasks.map((t) => [t.id, t]));
+    setTasks((prev) => {
+      if (prev.length === 0) return liveTasks;
+      const merged = prev.map((existing) => liveById.get(existing.id) ?? existing);
+      const seen = new Set(prev.map((x) => x.id));
+      for (const lt of liveTasks) {
+        if (!seen.has(lt.id)) merged.unshift(lt);
+      }
+      return merged;
+    });
+    setActiveTask((current) => (current ? liveById.get(current.id) ?? current : null));
+  }, [liveTasks]);
 
   // Keep selected project pill scrolled smoothly into view inside the single-row tablist
   useEffect(() => {
@@ -1085,7 +1104,8 @@ export default function TasksPanel({
   async function claimTask(id: string) {
     try {
       const targetTask = tasks.find((t) => t.id === id) || activeTask;
-      if (!canManageTask(targetTask)) {
+      const isUnassigned = !targetTask || getTaskAssigneeIds(targetTask).length === 0;
+      if (!isUnassigned && !canManageTask(targetTask)) {
         toast.warning(
           "للعرض فقط — يجب أن يتم تعيينك من قِبل أحد المعينين أو الأدمن أو الأكونت مانجر",
         );
@@ -1115,9 +1135,10 @@ export default function TasksPanel({
         },
       );
       const assigner = getTaskAssignerLabel(targetTask);
-      const assignerEmail = targetTask?.assignedByEmail || targetTask?.createdByEmail || null;
+      const assignerEmail = (targetTask?.assignedByEmail || targetTask?.createdByEmail || "").trim().toLowerCase() || null;
       void notifyAdmins(db, {
-        targetRoles: ["super_admin", "ops_admin"],
+        targetRoles: assignerEmail ? ["super_admin", "ops_admin"] : ["super_admin"],
+        ...(assignerEmail ? { targetEmails: [assignerEmail] } : {}),
         category: "task",
         eventType: "task_claimed",
         title: `Task Claimed & Started: ${targetTask?.title || "Directive"}`,
@@ -1143,9 +1164,13 @@ export default function TasksPanel({
 
   async function handleDeleteTask(taskId: string) {
     const targetTask = tasks.find((t) => t.id === taskId) || activeTask;
-    if (!canManageTask(targetTask)) {
+    const createdByUid = typeof targetTask?.createdBy === "string" ? targetTask.createdBy : "";
+    const normalizedRole = (workerRole || "").toLowerCase();
+    const isPrivileged =
+      normalizedRole.includes("admin") || normalizedRole.includes("account_manager");
+    if (!targetTask || (createdByUid !== uid && !isPrivileged)) {
       toast.warning(
-        "للعرض فقط — الحذف متاح فقط للمعينين على التاسك أو الأدمن أو الأكونت مانجر",
+        "للعرض فقط — حذف التاسك متاح فقط لمنشئ التاسك أو الأدمن / الأكونت مانجر",
       );
       return;
     }
