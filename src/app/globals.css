@@ -1,16 +1,20 @@
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Oswald:wght@500;600;700&display=swap");
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: var(--font-jakarta), var(--font-arabic), "Plus Jakarta Sans", "IBM Plex Sans Arabic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-heading: var(--font-heading), var(--font-jakarta), "Plus Jakarta Sans", "IBM Plex Sans Arabic", sans-serif;
-  --font-mono: var(--font-jetbrains), var(--font-arabic), "JetBrains Mono", "IBM Plex Sans Arabic", monospace;
+  --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Arabic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-heading: "Oswald", "Plus Jakarta Sans", "IBM Plex Sans Arabic", sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Sans Arabic", monospace;
 }
 
 @layer base {
   :root {
     color-scheme: light dark;
+    --font-jakarta: "Plus Jakarta Sans";
+    --font-arabic: "IBM Plex Sans Arabic";
+    --font-jetbrains: "JetBrains Mono";
     --brand-accent-light: #dc2626;
     --brand-accent-dark: #f87171;
     --accent-color: var(--brand-accent-light);

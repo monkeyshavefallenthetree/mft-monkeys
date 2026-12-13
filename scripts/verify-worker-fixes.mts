@@ -1642,12 +1642,15 @@ await test("buildWeeklyHoursSummary enforces Cairo 7-day window, excludes missio
 
 await test("Round-5 Studio typography, native <dialog> Command Palette, TodayHero & WeeklyHours invariants hold", () => {
   const layoutSrc = fs.readFileSync(path.join(ROOT, "src", "app", "layout.tsx"), "utf8");
-  assert.ok(layoutSrc.includes("Plus_Jakarta_Sans"), "layout.tsx must load Plus_Jakarta_Sans");
-  assert.ok(layoutSrc.includes("IBM_Plex_Sans_Arabic"), "layout.tsx must load IBM_Plex_Sans_Arabic");
-  assert.ok(layoutSrc.includes("JetBrains_Mono"), "layout.tsx must load JetBrains_Mono");
+  assert.ok(layoutSrc.includes("https://fonts.googleapis.com"), "layout.tsx must preconnect Google Fonts");
+  assert.ok(!layoutSrc.includes("next/font/google"), "layout.tsx must avoid build-time next/font/google fetch crashes on Hostinger");
   assert.ok(layoutSrc.includes('name="color-scheme" content="light dark"'), "layout.tsx must declare color-scheme meta");
 
   const cssSrc = fs.readFileSync(path.join(ROOT, "src", "app", "globals.css"), "utf8");
+  assert.ok(cssSrc.includes("Plus+Jakarta+Sans"), "globals.css must load Plus Jakarta Sans");
+  assert.ok(cssSrc.includes("IBM+Plex+Sans+Arabic"), "globals.css must load IBM Plex Sans Arabic");
+  assert.ok(cssSrc.includes("JetBrains+Mono"), "globals.css must load JetBrains Mono");
+  assert.ok(cssSrc.includes("Oswald"), "globals.css must load Oswald");
   assert.ok(cssSrc.includes("color-scheme: light dark"), "globals.css must set color-scheme: light dark");
   assert.ok(cssSrc.includes("light-dark("), "globals.css must set accent-color with light-dark()");
   assert.ok(cssSrc.includes("dialog:modal"), "globals.css must style dialog:modal overscroll-behavior: contain");
