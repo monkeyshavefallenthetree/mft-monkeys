@@ -19,7 +19,11 @@ const uidRateBuckets = new Map<string, number[]>();
 
 function getVapidConfig() {
   return {
-    publicKey: (process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || DEFAULT_VAPID_PUBLIC_KEY).trim(),
+    publicKey: (
+      process.env.VAPID_PUBLIC_KEY ||
+      process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
+      DEFAULT_VAPID_PUBLIC_KEY
+    ).trim(),
     privateKey: (process.env.VAPID_PRIVATE_KEY || "").trim(),
     subject: (process.env.VAPID_SUBJECT || "mailto:admin@mft.com").trim(),
   };
@@ -162,7 +166,9 @@ export async function GET() {
   return NextResponse.json(
     {
       publicKey: cfg.publicKey,
+      configured: check.valid,
       vapidValid: check.valid,
+      reason: check.valid ? undefined : check.reason,
     },
     {
       headers: {

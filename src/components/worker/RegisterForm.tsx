@@ -168,8 +168,8 @@ export default function RegisterForm() {
       });
 
       const fullName = `${firstName.trim()} ${lastName.trim()}`.trim();
-      await import("@/lib/worker/adminNotifications")
-        .then(({ notifyAdmins }) =>
+      await Promise.allSettled([
+        import("@/lib/worker/adminNotifications").then(({ notifyAdmins }) =>
           notifyAdmins(fb.db, {
             targetRoles: ["super_admin", "hr_admin"],
             category: "hr",
@@ -179,9 +179,20 @@ export default function RegisterForm() {
             href: "/admin/workers?status=pending",
             actorUid: user.uid,
             actorName: fullName,
+            urgent: true,
           }),
-        )
-        .catch(() => {});
+        ),
+        user.getIdToken().then((idToken) =>
+          fetch("/api/notify-registration", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${idToken}`,
+            },
+            keepalive: true,
+          }),
+        ),
+      ]);
 
       sessionStorage.removeItem("workerLoginTime");
       sessionStorage.removeItem("workerShiftMode");

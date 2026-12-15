@@ -27,9 +27,12 @@ export default function WorkerAuthShell({ children, variant = "narrow", footer }
       {/* Top Header */}
       <header className="relative z-10 mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-600 font-bold text-white shadow-md shadow-red-900/30">
-            M
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/icons/mft-logo.png"
+            alt="MFT Monkeys Logo"
+            className="h-10 w-10 rounded-xl object-cover shadow-md shadow-red-900/30 ring-1 ring-black/10 dark:ring-white/15"
+          />
           <div>
             <span className="text-base font-bold text-zinc-900 dark:text-white tracking-tight">MFT Monkeys</span>
             <p className="text-[11px] text-zinc-500">Worker &amp; Team Portal</p>
@@ -74,8 +77,23 @@ export default function WorkerAuthShell({ children, variant = "narrow", footer }
       {/* Center Auth Card */}
       <main className="relative z-10 mx-auto w-full px-4 py-8 flex flex-1 items-center justify-center">
         <div className={`w-full ${variant === "wide" ? "max-w-2xl" : "max-w-md"} animate-slide-up`}>
-          <div className="rounded-2xl border border-zinc-200 bg-white p-6 sm:p-8 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
-            {children}
+          <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="relative h-24 w-full overflow-hidden bg-[#09090b]">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/brand/mft-studio-hero.jpg"
+                alt="MFT Studio"
+                className="h-full w-full object-cover opacity-80"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent" />
+              <div className="absolute bottom-2.5 left-5 flex items-center gap-2">
+                <span className="rounded-md bg-red-600/90 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+                  MFT Studio
+                </span>
+                <span className="text-[11px] font-medium text-zinc-200">Monkeys from Trees</span>
+              </div>
+            </div>
+            <div className="p-6 sm:p-8">{children}</div>
           </div>
           {footer ? <div className="mt-6 text-center text-xs text-zinc-500">{footer}</div> : null}
         </div>

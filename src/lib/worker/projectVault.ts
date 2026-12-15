@@ -1042,6 +1042,23 @@ export async function createWorkerVaultItem(
     updatedByName: byName,
   });
 
+  void import("./adminNotifications")
+    .then(({ notifyAdmins }) =>
+      notifyAdmins(db, {
+        targetRoles: ["super_admin", "ops_admin"],
+        category: "project",
+        eventType: "vault_item_created",
+        title: `🗂️ Vault Link Added: ${title.slice(0, 120)}`,
+        body: `${byName} added "${title.slice(0, 120)}" (${categoryLabel}) to ${input.projectName.trim() || "Project"}.`,
+        href: `/admin/projects?project=${encodeURIComponent(projectId)}`,
+        actorUid: byUid,
+        actorName: byName,
+        projectId,
+        entityId: docRef.id,
+      }),
+    )
+    .catch(() => {});
+
   return docRef.id;
 }
 
@@ -1168,6 +1185,23 @@ export async function updateWorkerVaultItem(
     createdByName: existing.createdByName || byName,
     updatedByName: byName,
   });
+
+  void import("./adminNotifications")
+    .then(({ notifyAdmins }) =>
+      notifyAdmins(db, {
+        targetRoles: ["super_admin", "ops_admin"],
+        category: "project",
+        eventType: "vault_item_updated",
+        title: `✏️ Vault Link Updated: ${title.slice(0, 120)}`,
+        body: `${byName} updated "${title.slice(0, 120)}" in ${existing.projectName || "Project"}: ${summary}.`,
+        href: `/admin/projects?project=${encodeURIComponent(existing.projectId)}`,
+        actorUid: byUid,
+        actorName: byName,
+        projectId: existing.projectId,
+        entityId: existing.id,
+      }),
+    )
+    .catch(() => {});
 }
 
 function mirrorWorkerVaultToSupabase(
@@ -1236,7 +1270,24 @@ export async function deleteWorkerVaultItem(
   db: Firestore,
   projectId: string,
   itemId: string,
+  meta?: { title?: string; actorUid?: string; actorName?: string },
 ): Promise<void> {
   await deleteDoc(doc(db, "projects", projectId, "vaultItems", itemId));
   mirrorWorkerVaultDeleteToSupabase(db, itemId, projectId);
+  void import("./adminNotifications")
+    .then(({ notifyAdmins }) =>
+      notifyAdmins(db, {
+        targetRoles: ["super_admin", "ops_admin"],
+        category: "project",
+        eventType: "vault_item_deleted",
+        title: `🗑️ Vault Link Deleted${meta?.title ? `: ${meta.title}` : ""}`,
+        body: `${meta?.actorName || "Team member"} deleted a Client Data Vault item.`,
+        href: `/admin/projects?project=${encodeURIComponent(projectId)}`,
+        actorUid: meta?.actorUid,
+        actorName: meta?.actorName,
+        projectId,
+        entityId: itemId,
+      }),
+    )
+    .catch(() => {});
 }

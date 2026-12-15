@@ -1185,6 +1185,20 @@ export default function TasksPanel({
 
     try {
       await deleteTask(db, taskId);
+      const assignerEmail = (targetTask.assignedByEmail || targetTask.createdByEmail || "").trim().toLowerCase() || null;
+      void notifyAdmins(db, {
+        targetRoles: assignerEmail ? ["super_admin", "ops_admin"] : ["super_admin"],
+        ...(assignerEmail ? { targetEmails: [assignerEmail] } : {}),
+        category: "task",
+        eventType: "task_deleted",
+        title: `🗑️ Task Deleted: ${targetTask.title}`,
+        body: `${workerName || "Team Member"} deleted task "${targetTask.title}"${targetTask.projectName ? ` (${targetTask.projectName})` : ""}.`,
+        href: "/admin/tasks",
+        actorUid: uid,
+        actorName: workerName || "Team Member",
+        taskId,
+        projectId: targetTask.projectId || undefined,
+      });
       toast.success("Task deleted");
       if (activeTask?.id === taskId) setActiveTask(null);
       await refresh();

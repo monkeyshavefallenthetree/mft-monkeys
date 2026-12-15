@@ -238,11 +238,11 @@ async function saveSubscriptionToWorkerDoc(
       return entry;
     }
 
-    // Replace matching endpoint and keep up to 4 most recent device subscriptions
+    // Replace matching endpoint and keep up to 8 most recent device subscriptions
     const filtered = existing.filter(
       (item) => item && typeof item.endpoint === "string" && item.endpoint !== entry.endpoint,
     );
-    const next = [entry, ...filtered].slice(0, 4);
+    const next = [entry, ...filtered].slice(0, 8);
 
     // 1. Primary path: save to `webPushSubscriptions` + `webPushUpdatedAt` (never clobbers native Expo token)
     try {
@@ -343,14 +343,47 @@ export async function pruneDeadWorkerPushTargets(
   }
 }
 
+let cachedWorkerVapid: { publicKey: string; configured: boolean | null; fetchedAt: number } | null = null;
+
+async function fetchWorkerVapidPublicKey(force = false): Promise<{ publicKey: string; configured: boolean | null }> {
+  if (!force && cachedWorkerVapid && Date.now() - cachedWorkerVapid.fetchedAt < 60_000) {
+    return { publicKey: cachedWorkerVapid.publicKey, configured: cachedWorkerVapid.configured };
+  }
+  try {
+    const res = await fetch("/api/web-push", { cache: "no-store" });
+    if (res.ok) {
+      const json = (await res.json()) as { publicKey?: string; configured?: boolean; vapidValid?: boolean };
+      const publicKey =
+        typeof json.publicKey === "string" && json.publicKey.trim()
+          ? json.publicKey.trim()
+          : DEFAULT_VAPID_PUBLIC_KEY;
+      const configured =
+        typeof json.configured === "boolean"
+          ? json.configured
+          : typeof json.vapidValid === "boolean"
+            ? json.vapidValid
+            : null;
+      cachedWorkerVapid = { publicKey, configured, fetchedAt: Date.now() };
+      return { publicKey, configured };
+    }
+  } catch {
+    /* fallback to default public key */
+  }
+  return {
+    publicKey: DEFAULT_VAPID_PUBLIC_KEY,
+    configured: cachedWorkerVapid?.configured ?? null,
+  };
+}
+
 /**
- * Interactive subscription flow: requests permission, verifies VAPID key & expiration,
+ * Interactive subscription flow: requests permission, verifies live server VAPID key & expiration,
  * subscribes to PushManager, and saves the subscription to `workers/{uid}`.
  */
 export async function subscribeWorkerWebPush(
   db: Firestore,
   uid: string,
-): Promise<{ ok: boolean; reason?: string; subscription?: StoredPushSubscription }> {
+  opts?: { force?: boolean },
+): Promise<{ ok: boolean; reason?: string; subscription?: StoredPushSubscription; serverConfigured?: boolean | null }> {
   if (!isWebPushSupported()) {
     if (isIosDevice() && !isStandalonePwa()) {
       return { ok: false, reason: "ios_needs_install" };
@@ -373,7 +406,8 @@ export async function subscribeWorkerWebPush(
   }
 
   try {
-    const appServerKey = urlBase64ToUint8Array(DEFAULT_VAPID_PUBLIC_KEY);
+    const vapidInfo = await fetchWorkerVapidPublicKey(Boolean(opts?.force));
+    const appServerKey = urlBase64ToUint8Array(vapidInfo.publicKey);
     let sub = await reg.pushManager.getSubscription();
 
     if (sub) {
@@ -399,11 +433,11 @@ export async function subscribeWorkerWebPush(
       });
     }
 
-    const saved = await saveSubscriptionToWorkerDoc(db, uid, sub.toJSON());
+    const saved = await saveSubscriptionToWorkerDoc(db, uid, sub.toJSON(), { force: opts?.force });
     if (!saved) {
-      return { ok: false, reason: "save_failed" };
+      return { ok: false, reason: "save_failed", serverConfigured: vapidInfo.configured };
     }
-    return { ok: true, subscription: saved };
+    return { ok: true, subscription: saved, serverConfigured: vapidInfo.configured };
   } catch (err) {
     console.warn("[WebPush] pushManager.subscribe error:", err);
     return { ok: false, reason: "subscribe_failed" };

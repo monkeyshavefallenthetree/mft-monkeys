@@ -3494,9 +3494,12 @@ export default function DashboardApp() {
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           {/* Logo & Identity */}
           <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-red-600 to-rose-700 font-bold text-white shadow-sm shadow-red-600/25">
-              M
-            </div>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/icons/mft-logo.png"
+              alt="MFT Logo"
+              className="h-9 w-9 shrink-0 rounded-xl object-cover shadow-sm shadow-red-600/25 ring-1 ring-black/10 dark:ring-white/15"
+            />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-extrabold tracking-tight text-zinc-950 dark:text-white">

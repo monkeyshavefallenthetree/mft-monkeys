@@ -26,7 +26,9 @@ interface Props {
 }
 
 const DISMISS_KEY = "mft.pwaBanner.snoozedUntil";
-const SNOOZE_MS = 7 * 24 * 60 * 60 * 1000; // 7-day snooze
+const STANDALONE_DISMISS_KEY = "mft.pwaBanner.standaloneSnoozedUntil";
+const SNOOZE_MS = 7 * 24 * 60 * 60 * 1000; // 7-day snooze for regular browser tabs
+const STANDALONE_SNOOZE_MS = 24 * 60 * 60 * 1000; // 24h max snooze inside Home Screen app
 
 export default function PwaPushBanner({ db, uid }: Props) {
   const [mounted, setMounted] = useState(false);
@@ -41,12 +43,16 @@ export default function PwaPushBanner({ db, uid }: Props) {
 
   useEffect(() => {
     setMounted(true);
-    setStandalone(isStandalonePwa());
+    const isStandaloneNow = isStandalonePwa();
+    setStandalone(isStandaloneNow);
     setIos(isIosDevice());
     setPushSupported(isWebPushSupported());
     setPermission(getNotificationPermission());
     try {
-      const rawUntil = localStorage.getItem(DISMISS_KEY);
+      // Never let an earlier Safari browser dismissal hide the 1-tap push activator
+      // after the user adds the app to their iPhone/Android Home Screen.
+      const activeKey = isStandaloneNow ? STANDALONE_DISMISS_KEY : DISMISS_KEY;
+      const rawUntil = localStorage.getItem(activeKey);
       const untilMs = rawUntil ? Number(rawUntil) : 0;
       setDismissed(Number.isFinite(untilMs) && untilMs > Date.now());
     } catch {
@@ -81,14 +87,26 @@ export default function PwaPushBanner({ db, uid }: Props) {
       }
     };
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
-    return () => navigator.serviceWorker?.removeEventListener("message", onSwMessage);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void syncWorkerWebPushIfGranted(db, uid).then((ok) => {
+          setSubscribed(ok);
+          setPermission(getNotificationPermission());
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      navigator.serviceWorker?.removeEventListener("message", onSwMessage);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [mounted, db, uid]);
 
   const handleEnablePush = useCallback(async () => {
     if (!db || !uid) return;
     setBusy(true);
     try {
-      const res = await subscribeWorkerWebPush(db, uid);
+      const res = await subscribeWorkerWebPush(db, uid, { force: true });
       setPermission(getNotificationPermission());
       if (res.ok) {
         setSubscribed(true);
@@ -152,7 +170,11 @@ export default function PwaPushBanner({ db, uid }: Props) {
   const dismiss = () => {
     setDismissed(true);
     try {
-      localStorage.setItem(DISMISS_KEY, String(Date.now() + SNOOZE_MS));
+      if (standalone) {
+        localStorage.setItem(STANDALONE_DISMISS_KEY, String(Date.now() + STANDALONE_SNOOZE_MS));
+      } else {
+        localStorage.setItem(DISMISS_KEY, String(Date.now() + SNOOZE_MS));
+      }
     } catch {
       /* ignore */
     }
