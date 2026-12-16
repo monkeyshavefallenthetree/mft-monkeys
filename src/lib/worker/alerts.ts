@@ -75,7 +75,8 @@ function sortAlerts(list: AlertRow[]): AlertRow[] {
 function buildWorkerAlertQueries(db: Firestore, uid: string) {
   const col = collection(db, "alerts");
   return [
-    query(col, where("recipients", "array-contains-any", [uid, "all"]), limit(40)),
+    query(col, where("recipients", "array-contains", uid), limit(40)),
+    query(col, where("recipients", "array-contains", "all"), limit(30)),
     query(col, where("recipient", "==", "all"), limit(30)),
     query(col, where("workerId", "==", uid), limit(30)),
   ];
